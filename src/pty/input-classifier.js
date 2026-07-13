@@ -1,0 +1,56 @@
+// Input classifier (PLAN_FINAL A6). The wrapper's stdin carries two kinds of
+// bytes: real human keystrokes/paste, and terminal auto-responses the terminal
+// emits in reply to queries claude sends (cursor-position reports, Device
+// Attributes, focus in/out, etc.) — which arrive exactly when the TUI redraws,
+// i.e. right when a restoration would arm. Treating those as "user typed
+// something" would cancel restorations constantly; treating human input as
+// non-user would inject into a draft. So we positively recognize the terminal
+// responses and count everything else as human.
+//
+// This classifies a chunk as containing human input or not. It is intentionally
+// conservative in ONE direction only: an unrecognized escape sequence counts as
+// human (safer to cancel a restoration than to type into a draft).
+
+// Terminal → application auto-responses. All begin with ESC.
+const AUTO_RESPONSE_PATTERNS = [
+  /^\x1b\[\?\d+;\d+\$y/, // DECRPM mode report
+  /^\x1b\[\d+;\d+R/, // cursor position report (CPR)
+  /^\x1b\[>\d+;\d+;\d+c/, // secondary Device Attributes
+  /^\x1b\[\?\d[0-9;]*c/, // primary Device Attributes
+  /^\x1b\[I/, // focus in
+  /^\x1b\[O/, // focus out
+  /^\x1b\]11;rgb:[0-9a-f/]+\x07/i, // background color report (OSC 11)
+  /^\x1b\[\d+;\d+;\d+;\d+;\d+t/, // window size report
+  /^\x1bP[!-~]*\x1b\\/, // DCS ... ST (e.g. DECRQSS replies)
+];
+
+// Bracketed paste: content between these markers is human input.
+export const PASTE_START = '\x1b[200~';
+export const PASTE_END = '\x1b[201~';
+
+/**
+ * Does this stdin chunk contain human input (keystrokes or pasted text)?
+ * Auto-responses and empty chunks do not; anything else does.
+ */
+export function containsHumanInput(chunk) {
+  let s = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('latin1');
+  if (s.length === 0) return false;
+
+  // A bracketed paste is unambiguously human.
+  if (s.includes(PASTE_START)) return true;
+
+  // Peel off leading auto-responses; if bytes remain, they are human.
+  let progressed = true;
+  while (progressed && s.length > 0) {
+    progressed = false;
+    for (const re of AUTO_RESPONSE_PATTERNS) {
+      const m = re.exec(s);
+      if (m && m.index === 0) {
+        s = s.slice(m[0].length);
+        progressed = true;
+        break;
+      }
+    }
+  }
+  return s.length > 0;
+}

@@ -17,7 +17,7 @@ const MAX_MESSAGE_BYTES = 64 * 1024;
 const MAX_CONNECTIONS = 8;
 const CONN_IDLE_TIMEOUT_MS = 3000;
 
-export function createHookIpc({ onSessionStart, onSessionEnd, onWarn = () => {} }) {
+export function createHookIpc({ onSessionStart, onSessionEnd, onEvent, onWarn = () => {} }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sticky-fable-'));
   const sockPath = path.join(dir, 'hook.sock');
   const token = crypto.randomBytes(32).toString('hex');
@@ -95,9 +95,14 @@ export function createHookIpc({ onSessionStart, onSessionEnd, onWarn = () => {} 
         source: p.source,
       });
     } else if (p.hook_event_name === 'SessionEnd') {
-      onSessionEnd?.({ sessionId: p.session_id });
+      onSessionEnd?.({ sessionId: p.session_id, reason: typeof p.reason === 'string' ? p.reason : null });
     }
-    // Any other event type: ignore (forward-compatible).
+    // Forward every authenticated hook to the generic sensor sink (Stop,
+    // UserPromptSubmit, Notification, PreCompact, and the two above). The
+    // driver decides what to do; unknown names are naturally ignored.
+    if (typeof p.hook_event_name === 'string') {
+      onEvent?.({ name: p.hook_event_name, sessionId: p.session_id ?? null, raw: p });
+    }
   }
 
   const listening = new Promise((resolve, reject) => {

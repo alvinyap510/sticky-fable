@@ -21,21 +21,29 @@ export function createNotifier({ out = process.stderr } = {}) {
   const seen = [];
   const notes = [];
 
+  function pushNote(message) {
+    const clean = sanitize(message);
+    // Dedupe + cap: repeated runtime diagnostics must not grow unbounded.
+    if (notes.length >= MAX_NOTES || notes.includes(clean)) return;
+    notes.push(clean);
+  }
+
   return {
     fallbackDetected(summary) {
       seen.push(summary);
       // BEL: no visible characters, safe while the TUI owns the screen.
       out.write('\x07');
     },
+    restoreVerified(target) {
+      pushNote(`auto-restored model to ${target}`);
+    },
+    restoreFailed(target, reason) {
+      pushNote(`could not auto-restore ${target ?? 'model'}: ${reason}`);
+    },
     warn(message) {
       out.write(`sticky-fable: ${sanitize(message)}\n`);
     },
-    note(message) {
-      const clean = sanitize(message);
-      // Dedupe + cap: repeated runtime diagnostics must not grow unbounded.
-      if (notes.length >= MAX_NOTES || notes.includes(clean)) return;
-      notes.push(clean);
-    },
+    note: pushNote,
     exitSummary() {
       const lines = [];
       if (seen.length > 0) {

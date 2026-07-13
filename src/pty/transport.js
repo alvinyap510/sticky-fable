@@ -1,37 +1,75 @@
-// PTY transport abstraction (PLAN_FINAL §4, round-3 condition 7).
-//
-// The PTY backend is DELIBERATELY unselected: @lydell/node-pty vs node-pty
-// awaits an installation + supply-chain review, and Stage 1 (notify-only)
-// does not need a PTY at all — sensors ride on hooks + transcript tailing,
-// and interactive sessions run with inherited stdio.
-//
-// Stage 2's actuator must code against this interface only. Adding a
-// backend must not change any call site.
+// PTY transport (PLAN_FINAL §4). Backend: @lydell/node-pty, selected after a
+// smoke test (empty install scripts; per-platform prebuilt binaries as
+// optionalDependencies for darwin/linux/win32 × x64/arm64). It is an OPTIONAL
+// dependency: if it is absent or fails to load (unsupported platform, missing
+// prebuild), loadPtyBackend() returns null and the caller degrades to
+// inherited-stdio notify-only. Nothing else in the tree imports node-pty.
 
 /**
  * @typedef {Object} PtySpawnOptions
- * @property {string} file           executable path (argument array spawn, never a shell)
+ * @property {string} file
  * @property {string[]} args
  * @property {string} [cwd]
- * @property {Record<string, string>} [env]
+ * @property {Record<string,string>} [env]
  * @property {number} [cols]
  * @property {number} [rows]
  *
  * @typedef {Object} PtyTransport
- * @property {(data: string | Uint8Array) => boolean} write
- *   returns false when the backend applies backpressure; caller must await drain
- * @property {(cb: (chunk: Buffer) => void) => () => void} onOutput
- *   returns an unsubscribe function
+ * @property {(data: string | Uint8Array) => void} write
+ * @property {(cb: (chunk: string) => void) => () => void} onOutput  returns unsubscribe
  * @property {(cols: number, rows: number) => void} resize
  * @property {(signal?: string) => void} kill
- * @property {Promise<{code: number|null, signal: string|null}>} exited
- *   settles exactly once, on exit or spawn error
+ * @property {Promise<{exitCode: number, signal: number|null}>} exited
  */
 
-/** @param {PtySpawnOptions} _options @returns {PtyTransport} */
-export function createPtyTransport(_options) {
-  throw new Error(
-    'sticky-fable: no PTY backend is bundled in this release (auto-restore is Stage 2). ' +
-    'Interactive sessions run with inherited stdio.',
-  );
+// Resolved lazily so `import`ing this module never throws on a platform without
+// a prebuilt binary.
+export async function loadPtyBackend() {
+  try {
+    const mod = await import('@lydell/node-pty');
+    return mod.default ?? mod;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * @param {any} backend  the resolved node-pty module (from loadPtyBackend)
+ * @param {PtySpawnOptions} options
+ * @returns {PtyTransport}
+ */
+export function createPtyTransport(backend, { file, args, cwd, env, cols = 80, rows = 24 }) {
+  const child = backend.spawn(file, args, {
+    name: env?.TERM || 'xterm-256color',
+    cols,
+    rows,
+    cwd,
+    env,
+  });
+
+  const listeners = new Set();
+  child.onData((chunk) => {
+    for (const cb of listeners) cb(chunk);
+  });
+
+  const exited = new Promise((resolve) => {
+    child.onExit(({ exitCode, signal }) => resolve({ exitCode, signal: signal ?? null }));
+  });
+
+  return {
+    write(data) {
+      child.write(typeof data === 'string' ? data : Buffer.from(data).toString('utf8'));
+    },
+    onOutput(cb) {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+    resize(c, r) {
+      try { child.resize(c, r); } catch { /* child may have exited */ }
+    },
+    kill(signal) {
+      try { child.kill(signal); } catch { /* already gone */ }
+    },
+    exited,
+  };
 }

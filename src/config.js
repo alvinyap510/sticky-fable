@@ -11,15 +11,11 @@ export const MODES = new Set(['notify', 'auto']);
 export function loadConfig(env = process.env) {
   const warnings = [];
 
+  // `notify` stays the v0.2 default; `auto` enables guarded auto-restore when
+  // a PTY backend is available (main.js degrades auto→notify if it is not).
   let mode = env.STICKY_FABLE_MODE ?? 'notify';
   if (!MODES.has(mode)) {
     warnings.push(`unknown STICKY_FABLE_MODE "${mode}", using "notify"`);
-    mode = 'notify';
-  }
-  // Stage 1 is non-actuating: auto-restore is not built yet, so `auto`
-  // degrades to notify until the Stage 2 gates pass (PLAN_FINAL §6).
-  if (mode === 'auto') {
-    warnings.push('auto-restore is not available in this release; running in notify mode');
     mode = 'notify';
   }
 
@@ -33,4 +29,15 @@ export function loadConfig(env = process.env) {
   }
 
   return { mode, modelOverride, warnings };
+}
+
+// Restore target (PLAN_FINAL A5): the fallback event's own originalModel by
+// default (preserves [1m] variants), overridden by a validated
+// STICKY_FABLE_MODEL. Returns null if nothing valid is available.
+export function makeRestoreTarget(modelOverride) {
+  return (originalModel) => {
+    if (modelOverride && MODEL_PATTERN.test(modelOverride)) return modelOverride;
+    if (typeof originalModel === 'string' && MODEL_PATTERN.test(originalModel)) return originalModel;
+    return null;
+  };
 }

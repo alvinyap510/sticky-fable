@@ -36,3 +36,55 @@ export function summarizeFallback(evt) {
     fallbackModel: evt.fallbackModel,
   };
 }
+
+// --- /model confirmation (PLAN_FINAL A1, CORRECTED by 2.1.204 capture) ---
+//
+// The injected `/model <target>` is NOT a `local_command` system event. It is
+// a `user`-type event whose message.content string carries the command markup,
+// followed by a sibling `user` event with <local-command-stdout> (success) or
+// <local-command-stderr> (failure).
+
+function userContentString(evt) {
+  const c = evt?.message?.content;
+  return typeof c === 'string' ? c : null;
+}
+
+// COMMAND_ACCEPTED half: is this the `/model <target>` command echo event?
+export function isModelCommandEvent(evt, target) {
+  const c = userContentString(evt);
+  if (!c || evt.type !== 'user') return false;
+  if (!c.includes('<command-name>/model</command-name>')) return false;
+  const m = /<command-args>\s*([^<]*?)\s*<\/command-args>/.exec(c);
+  return !!m && m[1] === target;
+}
+
+// The stdout/stderr sibling: distinguishes accepted from rejected.
+export function modelCommandOutcome(evt) {
+  const c = userContentString(evt);
+  if (!c || evt.type !== 'user') return null;
+  if (c.includes('<local-command-stdout>')) return 'ok';
+  if (c.includes('<local-command-stderr>')) return 'error';
+  return null;
+}
+
+// MODEL_VERIFIED half: an assistant event actually running on the target model.
+// The `<synthetic>` placeholder (error/placeholder messages) is never a verify.
+export function assistantModel(evt) {
+  if (evt?.type !== 'assistant') return null;
+  const model = evt?.message?.model;
+  if (typeof model !== 'string' || model === '<synthetic>') return null;
+  return model;
+}
+
+// --- queue balance for the clean-prompt gate (PLAN_FINAL A3) ---
+// enqueue: +1; dequeue/remove/popAll: drain. popAll clears everything.
+export function queueDelta(evt, currentBalance) {
+  if (evt?.type !== 'queue-operation') return currentBalance;
+  switch (evt.operation) {
+    case 'enqueue': return currentBalance + 1;
+    case 'dequeue':
+    case 'remove': return Math.max(0, currentBalance - 1);
+    case 'popAll': return 0;
+    default: return currentBalance;
+  }
+}

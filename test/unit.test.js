@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 
 import { classify } from '../src/classify.js';
 import { shellQuote } from '../src/hooks/inject.js';
-import { loadConfig, MODEL_PATTERN } from '../src/config.js';
+import { loadConfig, makeRestoreTarget, MODEL_PATTERN } from '../src/config.js';
 import { isEligibleFallback, summarizeFallback } from '../src/transcript/events.js';
 import { createTailer } from '../src/transcript/tailer.js';
 import { parseVersion, sensorsSupported } from '../src/version.js';
@@ -40,13 +40,21 @@ test('shellQuote: survives hostile paths through a real POSIX shell', () => {
   assert.equal(out.stdout, nasty);
 });
 
-test('config: auto degrades to notify in Stage 1; invalid model ignored', () => {
+test('config: auto stays auto; invalid model ignored with a warning', () => {
   const c = loadConfig({ STICKY_FABLE_MODE: 'auto', STICKY_FABLE_MODEL: 'bad model!' });
-  assert.equal(c.mode, 'notify');
+  assert.equal(c.mode, 'auto');
   assert.equal(c.modelOverride, null);
-  assert.equal(c.warnings.length, 2);
+  assert.equal(c.warnings.length, 1);
   assert.ok(MODEL_PATTERN.test('claude-fable-5[1m]'));
   assert.ok(!MODEL_PATTERN.test('claude-fable-5\r/model'));
+});
+
+test('config: restore target prefers override, else originalModel', () => {
+  const withOverride = makeRestoreTarget('claude-opus-4-8');
+  assert.equal(withOverride('claude-fable-5'), 'claude-opus-4-8');
+  const noOverride = makeRestoreTarget(null);
+  assert.equal(noOverride('claude-fable-5[1m]'), 'claude-fable-5[1m]');
+  assert.equal(noOverride('bad model!'), null);
 });
 
 function goodEvent() {

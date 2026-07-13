@@ -18,17 +18,26 @@ export function shellQuote(s) {
 // The settings file lives in the IPC's private 0700 directory. The relay
 // receives the socket and token-file paths as argv; nothing secret goes
 // into claude's environment.
+// The sensor bus (PLAN_FINAL §2): the same relay is registered for every
+// event we consume. SessionStart/End → (re)bind; Stop → turn complete;
+// UserPromptSubmit → user activity / cancel; Notification → dialog open;
+// PreCompact → compaction in progress.
+export const SENSOR_HOOKS = [
+  'SessionStart',
+  'SessionEnd',
+  'Stop',
+  'UserPromptSubmit',
+  'Notification',
+  'PreCompact',
+];
+
 export function writeHookSettings(dir, sockPath, tokenFile) {
   const cmd = [process.execPath, RELAY_PATH, sockPath, tokenFile].map(shellQuote).join(' ');
   const hookEntry = [{ hooks: [{ type: 'command', command: cmd }] }];
-  const settings = {
-    hooks: {
-      SessionStart: hookEntry,
-      SessionEnd: hookEntry,
-    },
-  };
+  const hooks = {};
+  for (const name of SENSOR_HOOKS) hooks[name] = hookEntry;
   const settingsPath = path.join(dir, 'settings.json');
-  fs.writeFileSync(settingsPath, JSON.stringify(settings), { mode: 0o600 });
+  fs.writeFileSync(settingsPath, JSON.stringify({ hooks }), { mode: 0o600 });
   return settingsPath;
 }
 
