@@ -16,7 +16,7 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node --test test/unit.test.js test/integration.test.js test/stage2.test.js test/e2e.test.js"
+    "test": "node --test test/unit.test.js test/integration.test.js test/stage2.test.js test/screen.test.js test/e2e.test.js"
   },
   "repository": {
     "type": "git",

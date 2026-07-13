@@ -53,10 +53,12 @@ export function createDriver({
   let confirmDeadline = 0;
   let confirmPhase = null;
   let currentSession = null;
+  let sessionGen = 0; // bumped on every session switch; binds a rollback to its session
 
   function touch() { lastActivity = now(); }
 
   function resetSessionState() {
+    sessionGen++;
     state = States.WATCHING;
     pendingTarget = null;
     queueBalance = 0;
@@ -109,26 +111,53 @@ export function createDriver({
     }
   }
 
-  // Roll back stranded state after an aborted / timed-out injection, then prove
-  // an empty prompt. Returns true only if a clean idle prompt is observed.
-  async function rollback(progress) {
+  // Roll back stranded state after an aborted / timed-out injection, bound to
+  // the injection's session generation (review B1): never write rollback input
+  // into a session that changed under us. Returns 'clean' | 'unclean' |
+  // 'superseded'. For a submitted command, Escape is sent ONLY after positively
+  // classifying an open switch dialog; a clean prompt is then required to be
+  // STABLE before releasing buffered input.
+  async function rollback(progress, gen) {
+    const pollMs = injectOpts.pollMs ?? 50;
+    const stableMs = injectOpts.rollbackStableMs ?? 150;
+    const superseded = () => gen !== sessionGen;
+
     if (progress.submitted) {
-      // A switch dialog may be open; Escape dismisses it (cancels the switch).
-      // If the switch already applied, Escape is a harmless no-op at the prompt.
-      write('\x1b');
+      // Classify: does a switch dialog appear, or did the switch apply cleanly?
+      const clsDeadline = now() + (injectOpts.dialogWaitMs ?? 3000);
+      let sawDialog = false;
+      while (now() < clsDeadline) {
+        if (superseded()) return 'superseded';
+        if (detector.switchDialogReady() || detector.looksLikeDialog()) { sawDialog = true; break; }
+        if (detector.isIdle()) break; // switch applied; nothing stranded
+        await delay(pollMs);
+      }
+      if (sawDialog) {
+        if (superseded()) return 'superseded';
+        write('\x1b'); // Escape dismisses the dialog (cancels the switch)
+      }
     } else if (progress.typed) {
-      // Our `/model` text sits in a box the gate proved empty; clear our own
-      // text (not a user draft) with Ctrl-U.
-      write('\x15');
+      if (superseded()) return 'superseded';
+      write('\x15'); // Ctrl-U clears our own stranded text (box was empty first)
     } else {
-      return true; // nothing was sent
+      return 'clean'; // nothing was sent
     }
+
+    // Require a STABLE idle, dialog-free prompt before declaring clean.
     const deadline = now() + rollbackTimeoutMs;
+    let stableSince = null;
     while (now() < deadline) {
-      if (detector.isIdle()) return true;
-      await delay(injectOpts.pollMs ?? 50);
+      if (superseded()) return 'superseded';
+      const clean = detector.isIdle() && !detector.looksLikeDialog();
+      if (clean) {
+        if (stableSince === null) stableSince = now();
+        if (now() - stableSince >= stableMs) return 'clean';
+      } else {
+        stableSince = null;
+      }
+      await delay(pollMs);
     }
-    return false;
+    return 'unclean';
   }
 
   return {
@@ -197,16 +226,16 @@ export function createDriver({
 
     onTranscriptEvent(evt) {
       touch();
-      // Strict session correlation BEFORE any accounting (review H3): an event
-      // from a closing old tailer must not touch the new session's gate.
-      if (evt?.sessionId != null && currentSession != null && evt.sessionId !== currentSession) return;
+      // Strict session correlation BEFORE any accounting (review H3/#4): once
+      // bound, an event MUST carry this exact session id — a missing or
+      // mismatched id (e.g. from a closing old tailer) touches nothing.
+      if (currentSession != null && evt?.sessionId !== currentSession) return;
 
       queueBalance = queueDelta(evt, queueBalance);
 
       if (state !== States.RESTORING && state !== States.COMMAND_ACCEPTED) return;
-      // Confirmation events must be main-thread and this exact session.
+      // Confirmation events must additionally be main-thread (not a sidechain).
       if (evt?.isSidechain !== false) return;
-      if (currentSession != null && evt?.sessionId !== currentSession) return;
 
       if (confirmPhase === 'await-command') {
         if (isModelCommandEvent(evt, pendingTarget)) {
@@ -254,6 +283,7 @@ export function createDriver({
       injecting = true;
       confirmPhase = 'await-command';
       const target = pendingTarget;
+      const gen = sessionGen;
       const tok = { aborted: false };
       abort = tok;
       const progress = {};
@@ -273,12 +303,15 @@ export function createDriver({
         if (result === InjectResult.SUBMITTED || result === InjectResult.CONFIRMED_DIALOG) {
           confirmDeadline = now() + confirmTimeoutMs;
         } else {
-          // ABORTED or ECHO_TIMEOUT: roll back stranded text/dialog and prove
-          // a clean prompt before the owner flushes any buffered human input.
-          resolvedClean = await rollback(progress);
-          if (result === InjectResult.ECHO_TIMEOUT) fail('prompt echo not observed');
-          if (!resolvedClean && !failedForSession) {
-            // Could not prove a safe screen: stop acting for this session.
+          // ABORTED or ECHO_TIMEOUT: roll back stranded text/dialog and prove a
+          // stable clean prompt before the owner flushes buffered human input.
+          const rb = await rollback(progress, gen);
+          resolvedClean = rb === 'clean';
+          if (rb === 'superseded') {
+            // The session changed under us; the new session owns state now.
+          } else if (result === InjectResult.ECHO_TIMEOUT) {
+            fail('prompt echo not observed');
+          } else if (rb === 'unclean' && !failedForSession) {
             failedForSession = true;
             state = States.FAILED;
             notifier.restoreFailed?.(target, 'could not restore a clean prompt after abort');

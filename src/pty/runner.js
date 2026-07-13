@@ -118,6 +118,12 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
   }
 
   const onStdin = (data) => {
+    // Interactive Ctrl-Z arrives as a raw byte (0x1a) in raw mode, not as
+    // SIGTSTP (review B2). Intercept it and suspend both child and wrapper.
+    if (!driver.injectionActive() && data.includes(0x1a)) {
+      suspendSelf();
+      return;
+    }
     const human = containsHumanInput(data);
     if (driver.injectionActive()) {
       if (human) {
@@ -141,18 +147,22 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     detector.resize(c, r);
   };
 
-  // Coordinated job control (review B2). On SIGTSTP: abort injection, restore
-  // the prior terminal mode, then re-raise the stop so the shell suspends us
-  // normally. On SIGCONT: re-enter raw mode, resize, reset quiescence, resume.
-  const onSigtstp = () => {
+  // Coordinated job control (review B2). Suspend both the PTY child and the
+  // wrapper, restoring the prior terminal mode first so the shell never sees a
+  // raw terminal while stopped; re-raise the stop so we actually suspend. On
+  // SIGCONT: re-enter raw mode, resume the child, resize, reset quiescence.
+  const suspendSelf = () => {
     driver.onSuspend();
     try { if (rawSet && stdin.isTTY) stdin.setRawMode(prevRaw === true); } catch { /* ignore */ }
+    try { pty?.kill('SIGTSTP'); } catch { /* ignore */ } // stop the child
     process.removeListener('SIGTSTP', onSigtstp);
-    try { process.kill(process.pid, 'SIGTSTP'); } catch { /* ignore */ }
+    try { process.kill(process.pid, 'SIGTSTP'); } catch { /* ignore */ } // stop self
   };
+  function onSigtstp() { suspendSelf(); }
   const onSigcont = () => {
     driver.onSuspend();
     try { if (stdin.isTTY) { stdin.setRawMode(true); rawSet = true; } } catch { /* ignore */ }
+    try { pty?.kill('SIGCONT'); } catch { /* ignore */ } // resume the child
     process.on('SIGTSTP', onSigtstp);
     installed.push(['SIGTSTP', onSigtstp]);
     onResize();

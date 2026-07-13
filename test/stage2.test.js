@@ -296,6 +296,30 @@ test('driver: cross-session confirmation events are ignored (review H8)', async 
   assert.equal(h.driver.state, 'RESTORING'); // unchanged; wrong session
 });
 
+test('driver: queue events from another session never move the balance (review #4)', () => {
+  const h = makeHarness();
+  h.driver.onTranscriptEvent({ type: 'queue-operation', operation: 'enqueue', sessionId: 'other', content: 'x' });
+  assert.equal(h.driver.queueBalance, 0);
+  h.driver.onTranscriptEvent({ type: 'queue-operation', operation: 'enqueue' }); // missing id
+  assert.equal(h.driver.queueBalance, 0);
+  h.driver.onTranscriptEvent({ type: 'queue-operation', operation: 'enqueue', sessionId: SESSION, content: 'x' });
+  assert.equal(h.driver.queueBalance, 1);
+});
+
+test('driver: session switch mid-injection => rollback superseded, no writes into new session', async () => {
+  const h = makeHarness({ autoEcho: false }); // stall echo so injection is in-flight
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200);
+  const tickP = h.driver.tick();
+  h.driver.onSessionSwitch(); // /clear or /resume swaps the session under us
+  await tickP;
+  // Only the phase-1 text was written before the switch; rollback must NOT
+  // write Ctrl-U/Escape into the new session.
+  assert.deepEqual(h.writes, ['/model claude-fable-5']);
+  assert.equal(h.driver.state, 'WATCHING');
+});
+
 test('driver: session switch resets the FAILED latch (review H7)', async () => {
   const h = makeHarness();
   h.driver.onFallback({ originalModel: 'claude-fable-5' });

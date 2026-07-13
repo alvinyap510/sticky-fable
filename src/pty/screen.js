@@ -17,15 +17,22 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
   let grid = blank(height, width);
   let cr = 0; // cursor row
   let cc = 0; // cursor col
-  let epoch = 0; // increments on any erase-display churn — monotonic
-  let trusted = true; // false after an unhandled cursor/erase op, until a full repaint
+  let savedCr = 0, savedCc = 0; // DECSC/DECRC cursor save-restore
+  let epoch = 0; // increments on erase-display / screen churn — monotonic
+  let trusted = true; // false after an op that could desync the model
   const decoder = new StringDecoder('utf8');
   let esc = ''; // pending partial escape sequence across chunks
 
-  // Final bytes that do NOT move the cursor or change cell contents, so an
-  // unhandled one is a safe no-op and must NOT taint trust: SGR, mode set/reset,
-  // scroll region, save/restore, device status/reports, cursor style, etc.
-  const SAFE_NOOP_FINALS = new Set(['m', 'h', 'l', 'r', 's', 'u', 'n', 'c', 'q', 't', 'p', 'x', 'i']);
+  // Final bytes that neither move the cursor nor change cell contents, so an
+  // unhandled one is a genuine no-op and must NOT taint trust: SGR (m), device
+  // reports (n,c), cursor style (q), scroll region (r — claude only resets it),
+  // window ops (t), and similar. Modes (h/l) are classified separately because
+  // alt-screen switches DO change what "the screen" is.
+  const SAFE_NOOP_FINALS = new Set(['m', 'n', 'c', 'q', 'r', 't', 'p', 'i', 'x']);
+  // Private-mode numbers that switch the alternate screen buffer: entering one
+  // means our inline-screen proof is no longer valid.
+  const ALT_SCREEN_ENTER = new Set(['?1049', '?47', '?1047']);
+  const ALT_SCREEN_LEAVE = new Set(['?1049', '?47', '?1047']);
 
   function blank(h, w) {
     return Array.from({ length: h }, () => Array(w).fill(' '));
@@ -99,9 +106,11 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
       if (end === -1) return rest.length < 512 ? -1 : rest.length;
       return end + (rest[end] === '\x07' ? 1 : 2);
     }
-    if ('()#'.includes(t)) return rest.length >= 3 ? 3 : -1; // charset
-    if ('=>'.includes(t)) return 2; // keypad
-    if (/[@-Z\\^_a-z]/.test(t)) return 2; // simple ESC X
+    if ('()#'.includes(t)) return rest.length >= 3 ? 3 : -1; // charset select
+    if ('=>'.includes(t)) return 2; // keypad mode
+    if (t === '7') { savedCr = cr; savedCc = cc; return 2; } // DECSC
+    if (t === '8') { cr = savedCr; cc = savedCc; clampCursor(); return 2; } // DECRC
+    if (/[@-Z\\^_a-z]/.test(t)) return 2; // other simple ESC X
     return 2;
   }
 
@@ -134,10 +143,21 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
       case 'P': { const cnt = n || 1; grid[cr].splice(cc, cnt); while (grid[cr].length < width) grid[cr].push(' '); break; } // DCH
       case 'X': { const cnt = n || 1; for (let k = 0; k < cnt && cc + k < width; k++) grid[cr][cc + k] = ' '; break; } // ECH
       case '@': { const cnt = n || 1; for (let k = 0; k < cnt; k++) grid[cr].splice(cc, 0, ' '); grid[cr].length = width; break; } // ICH
+      case 's': savedCr = cr; savedCc = cc; break; // SCP (ANSI save cursor)
+      case 'u': cr = savedCr; cc = savedCc; break; // RCP (ANSI restore cursor)
+      case 'h': case 'l': {
+        // Modes. Alt-screen enter/leave changes what the screen is; leaving it
+        // (and full clears) restore a known state. Other modes (cursor vis,
+        // sync, paste, focus, mouse) are display-irrelevant no-ops.
+        const p = m[1];
+        if (final === 'h' && ALT_SCREEN_ENTER.has(p)) { epoch++; trusted = false; }
+        else if (final === 'l' && ALT_SCREEN_LEAVE.has(p)) { grid = blank(height, width); cr = 0; cc = 0; epoch++; trusted = true; }
+        break;
+      }
       default:
         // Fail closed: an unhandled final byte that could move the cursor or
-        // change contents taints trust until the next full repaint. Recognized
-        // non-positional ops (SGR, modes, reports) are safe no-ops.
+        // change contents taints trust. Recognized non-positional ops are
+        // genuine no-ops.
         if (!SAFE_NOOP_FINALS.has(final)) trusted = false;
         break;
     }
