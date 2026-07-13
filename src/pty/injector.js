@@ -22,14 +22,19 @@ export const InjectResult = Object.freeze({
 });
 
 export async function injectModel(
-  { write, sawEcho, switchDialogReady, isAborted = () => false, now, delay },
+  { write, sawEcho, switchDialogReady, isAborted = () => false, now, delay, progress = {} },
   target,
   { echoTimeoutMs = 4000, dialogWaitMs = 3000, dialogStableMs = 150, pollMs = 50 } = {},
 ) {
+  // `progress` is mutated so the caller knows how far we got and can roll back
+  // any stranded input-line text or an open dialog (review B1).
+  progress.typed = false;
+  progress.submitted = false;
   if (isAborted()) return InjectResult.ABORTED;
 
   // Phase 1: type without submitting.
   write(`/model ${target}`);
+  progress.typed = true;
 
   // Phase 2: wait for the EXACT echo on the input line.
   const echoDeadline = now() + echoTimeoutMs;
@@ -42,6 +47,7 @@ export async function injectModel(
 
   // Phase 3: submit.
   write('\r');
+  progress.submitted = true;
 
   // Phase 4: confirm the switch dialog only once it is COMPLETE and STABLE
   // (fully rendered, "Yes" selected) for dialogStableMs. Otherwise the switch

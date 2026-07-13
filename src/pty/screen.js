@@ -17,9 +17,15 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
   let grid = blank(height, width);
   let cr = 0; // cursor row
   let cc = 0; // cursor col
-  let epoch = 0; // increments on any dialog/erase-display churn — monotonic
+  let epoch = 0; // increments on any erase-display churn — monotonic
+  let trusted = true; // false after an unhandled cursor/erase op, until a full repaint
   const decoder = new StringDecoder('utf8');
   let esc = ''; // pending partial escape sequence across chunks
+
+  // Final bytes that do NOT move the cursor or change cell contents, so an
+  // unhandled one is a safe no-op and must NOT taint trust: SGR, mode set/reset,
+  // scroll region, save/restore, device status/reports, cursor style, etc.
+  const SAFE_NOOP_FINALS = new Set(['m', 'h', 'l', 'r', 's', 'u', 'n', 'c', 'q', 't', 'p', 'x', 'i']);
 
   function blank(h, w) {
     return Array.from({ length: h }, () => Array(w).fill(' '));
@@ -44,7 +50,14 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
   }
   function eraseDisplay(mode) {
     epoch++;
-    if (mode === 2 || mode === 3) { grid = blank(height, width); cr = 0; cc = 0; return; }
+    if (mode === 2 || mode === 3) {
+      // Full clear: a fresh, fully-known repaint follows — restore trust. Does
+      // NOT itself move the cursor (real terminals leave it in place; claude
+      // pairs [2J with an explicit [H).
+      grid = blank(height, width);
+      trusted = true;
+      return;
+    }
     if (mode === 1) { for (let r = 0; r < cr; r++) grid[r].fill(' '); eraseLine(1); }
     else { eraseLine(0); for (let r = cr + 1; r < height; r++) grid[r].fill(' '); }
   }
@@ -66,8 +79,12 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
       if (c === '\b') { if (cc > 0) cc--; i++; continue; }
       if (c === '\x07') { i++; continue; } // BEL
       if (c < ' ') { i++; continue; } // other control chars: ignore
-      putChar(c);
-      i++;
+      // Advance by whole code points so astral characters (surrogate pairs)
+      // occupy one cell and don't desync the grid.
+      const cp = s.codePointAt(i);
+      const ch = String.fromCodePoint(cp);
+      putChar(ch);
+      i += ch.length;
     }
   }
 
@@ -89,10 +106,15 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
   }
 
   function handleCSI(rest) {
-    // ESC [ params intermediates final
-    const m = /^\x1b\[([0-9;?]*)([ -/]*)([@-~])/.exec(rest);
-    if (!m) return rest.length < 64 ? -1 : 2; // incomplete or junk
-    const params = m[1].replace('?', '');
+    // ESC [ [private] params [intermediates] final. Full CSI grammar: parameter
+    // bytes are 0x30–0x3F (digits ; : < = > ?), intermediates 0x20–0x2F.
+    const m = /^\x1b\[([0-9;:<=>?]*)([ -/]*)([@-~])/.exec(rest);
+    if (!m) {
+      // Could be an incomplete sequence (defer) or genuine junk. Defer while
+      // plausibly incomplete; otherwise drop the ESC and continue.
+      return rest.length < 64 ? -1 : 2;
+    }
+    const params = m[1].replace(/[?<=>:]/g, '');
     const nums = params.split(';').map((p) => (p === '' ? undefined : parseInt(p, 10)));
     const final = m[3];
     const n = nums[0];
@@ -103,12 +125,21 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
       case 'B': cr += (n || 1); break;
       case 'C': cc += (n || 1); break;
       case 'D': cc -= (n || 1); break;
+      case 'E': cr += (n || 1); cc = 0; break; // CNL
+      case 'F': cr -= (n || 1); cc = 0; break; // CPL
       case 'd': cr = (n ? n - 1 : 0); break; // VPA
+      case '`': cc = (n ? n - 1 : 0); break; // HPA
       case 'K': eraseLine(n || 0); break;
       case 'J': eraseDisplay(n || 0); break;
       case 'P': { const cnt = n || 1; grid[cr].splice(cc, cnt); while (grid[cr].length < width) grid[cr].push(' '); break; } // DCH
+      case 'X': { const cnt = n || 1; for (let k = 0; k < cnt && cc + k < width; k++) grid[cr][cc + k] = ' '; break; } // ECH
       case '@': { const cnt = n || 1; for (let k = 0; k < cnt; k++) grid[cr].splice(cc, 0, ' '); grid[cr].length = width; break; } // ICH
-      default: break; // SGR (m), modes (h/l), etc.: no-op
+      default:
+        // Fail closed: an unhandled final byte that could move the cursor or
+        // change contents taints trust until the next full repaint. Recognized
+        // non-positional ops (SGR, modes, reports) are safe no-ops.
+        if (!SAFE_NOOP_FINALS.has(final)) trusted = false;
+        break;
     }
     clampCursor();
     return m[0].length;
@@ -120,9 +151,10 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
 
   return {
     feed,
-    resize(c, r) { width = Math.max(20, c); height = Math.max(4, r); grid = blank(height, width); cr = 0; cc = 0; },
+    resize(c, r) { width = Math.max(20, c); height = Math.max(4, r); grid = blank(height, width); cr = 0; cc = 0; trusted = false; },
     lines,
     get epoch() { return epoch; },
+    get trusted() { return trusted; },
     _grid: () => grid.map((r) => r.join('')),
   };
 }

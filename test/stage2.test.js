@@ -62,6 +62,22 @@ test('detector: split escape sequence across feeds is applied, not leaked', () =
   assert.ok(!d._lines().join('').includes('8;5;2m'));
 });
 
+test('detector: fail closed on an unhandled cursor op until a full repaint', () => {
+  const d = createPromptDetector();
+  d.feed('\x1b[2J\x1b[H❯ \r\n⏸ · ? for shortcuts ·');
+  assert.equal(d.isIdle(), true);
+  d.feed('\x1b[5S'); // SU (scroll up): cursor/content-affecting, unhandled
+  assert.equal(d.isIdle(), false, 'untrusted screen is never idle');
+  d.feed('\x1b[2J\x1b[H❯ \r\n⏸ · ? for shortcuts ·'); // full repaint restores trust
+  assert.equal(d.isIdle(), true);
+});
+
+test('detector: SGR/mode no-ops do not taint trust', () => {
+  const d = createPromptDetector();
+  d.feed('\x1b[2J\x1b[H\x1b[38;2;1;2;3m\x1b[?25l❯ \x1b[0m\r\n⏸ · ? for shortcuts ·');
+  assert.equal(d.isIdle(), true);
+});
+
 // --- input classifier ---
 
 test('input classifier: human vs terminal auto-responses', () => {
@@ -130,11 +146,11 @@ test('injector: abort before echo => ABORTED, nothing submitted', async () => {
 function makeHarness({ autoEcho = true } = {}) {
   const clk = fakeClock();
   const writes = [], notes = [], verified = [], failures = [];
-  const detState = { idle: true, empty: true, echo: false, dialog: false };
+  const detState = { idle: true, empty: true, echo: false, dialog: false, epoch: 0 };
   const detector = {
     feed() {}, isIdle: () => detState.idle && detState.empty, isBusy: () => !detState.idle,
     sawEcho: () => detState.echo, switchDialogReady: () => detState.dialog,
-    looksLikeDialog: () => detState.dialog,
+    looksLikeDialog: () => detState.dialog, epoch: () => detState.epoch,
   };
   const notifier = {
     fallbackDetected() {}, note: (m) => notes.push(m),
@@ -309,4 +325,48 @@ test('driver: user input mid-injection aborts and cancels', async () => {
   await tickP;
   assert.equal(h.driver.state, 'WATCHING');
   assert.ok(!h.writes.includes('\r')); // never submitted
+});
+
+test('driver: abort rolls back stranded /model text with Ctrl-U before clean', async () => {
+  const h = makeHarness({ autoEcho: false }); // echo stalls → stays in phase 2
+  const clk = h.clk;
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  clk.delay(200);
+  const tickP = h.driver.tick();
+  h.driver.onUserActivity(); // triggers abort mid-phase-2
+  await tickP;
+  // Ctrl-U (\x15) was written to clear our own stranded text; no CR submitted.
+  assert.ok(h.writes.includes('\x15'), 'rollback should clear stranded text');
+  assert.ok(!h.writes.includes('\r'));
+  assert.equal(h.driver.state, 'WATCHING');
+});
+
+test('driver: buffered human input is flushed only when the screen is proven clean', async () => {
+  // Exercised through the runner-shaped onInjectionEnd contract: resolvedClean
+  // true => flush; false => discard. Here we assert the driver reports clean
+  // after a successful rollback (detector idle by default in the harness).
+  const h = makeHarness({ autoEcho: false });
+  const ends = [];
+  // wrap: re-create a driver that records onInjectionEnd
+  const clk2 = fakeClock();
+  const writes2 = [];
+  const detState = { idle: true, empty: true, echo: false, dialog: false, epoch: 0 };
+  const detector = {
+    feed() {}, isIdle: () => detState.idle && detState.empty, isBusy: () => false,
+    sawEcho: () => detState.echo, switchDialogReady: () => false,
+    looksLikeDialog: () => false, epoch: () => detState.epoch,
+  };
+  const driver = createDriver({
+    now: clk2.now, delay: clk2.delay, write: (s) => writes2.push(s),
+    detector, notifier: { fallbackDetected() {}, note() {}, restoreVerified() {}, restoreFailed() {} },
+    restoreTarget: makeRestoreTarget(null), onInjectionEnd: (clean) => ends.push(clean),
+    quiesceMs: 100, injectOpts: { echoTimeoutMs: 300, pollMs: 20 },
+  });
+  driver.onBind(SESSION);
+  driver.onFallback({ originalModel: 'claude-fable-5' });
+  driver.onTurnComplete();
+  clk2.delay(200);
+  await driver.tick(); // echo never appears -> ECHO_TIMEOUT -> rollback (idle) -> clean
+  assert.deepEqual(ends, [true]); // screen proven clean -> owner may flush
 });

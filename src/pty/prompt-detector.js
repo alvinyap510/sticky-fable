@@ -40,13 +40,16 @@ export function createPromptDetector({ cols = 120, rows = 32 } = {}) {
   return {
     feed: (chunk) => screen.feed(chunk),
     resize: (c, r) => screen.resize(c, r),
+    epoch: () => screen.epoch,
+    trusted: () => screen.trusted,
 
     // Idle AND empty input box: footer says idle, and the prompt line has no
-    // user content. This is the gate's positive readiness signal.
+    // user content. Only ever true on a TRUSTED screen (fail closed if an
+    // unhandled cursor op has occurred since the last full repaint).
     isIdle() {
+      if (!screen.trusted) return false;
       if (!footerIsIdle()) return false;
-      const line = inputLine();
-      return line === '' || line === null ? line === '' : false;
+      return inputLine() === '';
     },
     isBusy() {
       const joined = screen.lines().join('\n');
@@ -56,9 +59,9 @@ export function createPromptDetector({ cols = 120, rows = 32 } = {}) {
     },
 
     // The input line currently shows EXACTLY `/model <target>` and nothing
-    // else (proves no draft was prepended). Used for phase-2 echo verify.
+    // else (proves no draft was prepended). Trusted screen only.
     sawEcho(target) {
-      return inputLine() === `/model ${target}`;
+      return screen.trusted && inputLine() === `/model ${target}`;
     },
 
     // A COMPLETE, unambiguous switch-confirmation dialog with the "Yes, switch"
@@ -68,14 +71,22 @@ export function createPromptDetector({ cols = 120, rows = 32 } = {}) {
     // to our target comes from buffering user input during our own injection.
     // Requiring all parts present stops a partial render from triggering a CR.
     switchDialogReady() {
+      if (!screen.trusted) return false;
       const rows = screen.lines();
-      const joined = rows.join('\n');
-      if (!joined.includes('Switch model?')) return false;
-      const yesIdx = rows.findIndex((r) => /\bYes, switch to\b/.test(r));
-      const noIdx = rows.findIndex((r) => /\bNo, go back\b/.test(r));
-      if (yesIdx === -1 || noIdx === -1 || yesIdx === noIdx) return false;
-      const yesSelected = rows[yesIdx].trimStart().startsWith(PROMPT_GLYPH);
-      const noSelected = rows[noIdx].trimStart().startsWith(PROMPT_GLYPH);
+      // Locate the LATEST title, then require the two option rows in order
+      // within a bounded adjacent region below it (review M6) — so stale or
+      // unrelated rows elsewhere on screen can't compose a false dialog.
+      let titleIdx = -1;
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (rows[i].includes('Switch model?')) { titleIdx = i; break; }
+      }
+      if (titleIdx === -1) return false;
+      const region = rows.slice(titleIdx + 1, titleIdx + 6);
+      const yLocal = region.findIndex((r) => /\bYes, switch to\b/.test(r));
+      const nLocal = region.findIndex((r) => /\bNo, go back\b/.test(r));
+      if (yLocal === -1 || nLocal === -1 || yLocal >= nLocal) return false;
+      const yesSelected = region[yLocal].trimStart().startsWith(PROMPT_GLYPH);
+      const noSelected = region[nLocal].trimStart().startsWith(PROMPT_GLYPH);
       return yesSelected && !noSelected;
     },
 

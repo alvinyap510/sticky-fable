@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { createHookIpc } from '../hooks/ipc.js';
 import { writeHookSettings, instrumentationArgs } from '../hooks/inject.js';
 import { createTailer } from '../transcript/tailer.js';
@@ -8,7 +9,13 @@ import { createPromptDetector } from './prompt-detector.js';
 import { containsHumanInput } from './input-classifier.js';
 import { createDriver } from '../driver.js';
 
-const SIGNAL_NUMBERS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGTERM: 15 };
+const MAX_INPUT_BUFFER = 64 * 1024; // cap buffered human input during injection
+
+// Inverse of os.constants.signals: number -> name, for mirroring any child
+// signal death onto the wrapper (review M8).
+const SIGNAL_NAME = Object.fromEntries(
+  Object.entries(os.constants.signals).map(([name, num]) => [num, name]),
+);
 
 // Auto-mode interactive run (Stage 2). claude runs inside a PTY so the driver
 // can inject `/model` at a clean prompt. Passthrough stays transparent; the
@@ -37,11 +44,19 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     now, delay,
     write: (s) => pty.write(s),
     detector, notifier, restoreTarget,
-    onInjectionEnd: flushInput,
+    onInjectionEnd: resolveBufferedInput,
   });
 
-  function flushInput() {
-    while (inputBuffer.length) pty.write(inputBuffer.shift());
+  // After an injection transaction ends, either flush the buffered human input
+  // (the screen was proven clean) or discard it and warn (review B1) — never
+  // flush Enter/paste into an unproven screen.
+  function resolveBufferedInput(resolvedClean) {
+    if (resolvedClean) {
+      while (inputBuffer.length) pty.write(inputBuffer.shift());
+    } else if (inputBuffer.length) {
+      inputBuffer.length = 0;
+      notifier.note('input during a failed model-restore was not delivered; please re-enter it');
+    }
   }
 
   function bind(sessionId, transcriptPath) {
@@ -107,7 +122,10 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     if (driver.injectionActive()) {
       if (human) {
         driver.onUserActivity(); // aborts the in-flight injection + cancels
-        inputBuffer.push(data); // delivered by flushInput once the injector stops
+        // Buffer for delivery once the transaction resolves cleanly. Cap it so
+        // a flood during a stuck injection can't grow without bound.
+        const size = inputBuffer.reduce((n, d) => n + d.length, 0);
+        if (size < MAX_INPUT_BUFFER) inputBuffer.push(data);
       } else {
         pty.write(data); // terminal auto-response: pass straight through
       }
@@ -123,9 +141,21 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     detector.resize(c, r);
   };
 
+  // Coordinated job control (review B2). On SIGTSTP: abort injection, restore
+  // the prior terminal mode, then re-raise the stop so the shell suspends us
+  // normally. On SIGCONT: re-enter raw mode, resize, reset quiescence, resume.
+  const onSigtstp = () => {
+    driver.onSuspend();
+    try { if (rawSet && stdin.isTTY) stdin.setRawMode(prevRaw === true); } catch { /* ignore */ }
+    process.removeListener('SIGTSTP', onSigtstp);
+    try { process.kill(process.pid, 'SIGTSTP'); } catch { /* ignore */ }
+  };
   const onSigcont = () => {
     driver.onSuspend();
-    try { if (stdin.isTTY) stdin.setRawMode(true); } catch { /* ignore */ }
+    try { if (stdin.isTTY) { stdin.setRawMode(true); rawSet = true; } } catch { /* ignore */ }
+    process.on('SIGTSTP', onSigtstp);
+    installed.push(['SIGTSTP', onSigtstp]);
+    onResize();
   };
   const forwardSignal = (sig) => () => { try { pty?.kill(sig); } catch { /* ignore */ } };
 
@@ -142,6 +172,8 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     }
     installed.push(['SIGCONT', onSigcont]);
     process.on('SIGCONT', onSigcont);
+    installed.push(['SIGTSTP', onSigtstp]);
+    process.on('SIGTSTP', onSigtstp);
 
     try {
       pty = createPtyTransport(backend, {
@@ -165,8 +197,7 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     pty.onOutput((chunk) => {
       const ok = stdout.write(chunk);
       if (!ok) { pty.pause?.(); stdout.once('drain', () => pty.resume?.()); }
-      driver.onOutput(chunk);
-      if (detector.isIdle()) driver.setDialogOpen(false);
+      driver.onOutput(chunk); // driver reconstructs the screen + manages dialog close
     });
 
     ticking = true;
@@ -181,12 +212,12 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     cleanup();
     try { notifier.exitSummary(); } catch { /* ignore */ }
 
-    // Mirror the child's termination (review M13).
+    // Mirror the child's termination for any signal (review M8/M13).
     if (signal) {
-      const num = typeof signal === 'number' ? signal : SIGNAL_NUMBERS[signal];
-      const name = typeof signal === 'string' ? signal : Object.keys(SIGNAL_NUMBERS).find((k) => SIGNAL_NUMBERS[k] === signal);
-      if (name) { try { process.kill(process.pid, name); } catch { /* ignore */ } }
+      const num = typeof signal === 'number' ? signal : os.constants.signals[signal];
+      const name = typeof signal === 'string' ? signal : SIGNAL_NAME[signal];
       process.exitCode = 128 + (num || 1);
+      if (name) { try { process.kill(process.pid, name); } catch { /* ignore */ } }
       return { code: null, signal };
     }
     process.exitCode = exitCode ?? 0;
