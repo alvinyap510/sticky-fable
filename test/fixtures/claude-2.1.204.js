@@ -1,6 +1,9 @@
-// Synthetic fixtures modeled on real claude 2.1.204 behavior captured under a
-// PTY. NO real session content — TUI chrome and schema-shaped events only.
-// Every field name/shape here was observed empirically; values are invented.
+// Synthetic fixtures modeled on real claude behavior captured under a PTY —
+// originally at 2.1.204, re-validated live at 2.1.207 (references/gate-findings.md:
+// the "Switch model?" dialog geometry and the /model footprint shapes here match
+// what real 2.1.207 emits). NO real session content — TUI chrome and
+// schema-shaped events only. Every field name/shape was observed empirically;
+// values are invented.
 //
 // The TUI helpers render into a terminal-screen model (CR/LF placed), so the
 // screen-based prompt detector reconstructs the same input line / footer /
@@ -21,13 +24,21 @@ export function renderBusy() {
 export function renderEcho(target) {
   return `\x1b[2J\x1b[H❯ /model ${target}\r\n${IDLE_FOOTER}`;
 }
-// The "Switch model?" confirmation dialog, options on separate lines with the
-// ❯ selection marker on "Yes" (as real claude renders a cached switch).
+// The "Switch model?" confirmation dialog. Captured from REAL claude 2.1.207
+// (see references/gate-findings.md): a title, a "slower/more tokens" note, a
+// blank spacer, a cache warning that wraps across two lines, another spacer,
+// THEN the two option lines — so "Yes, switch to" sits 6 grid rows below the
+// title. The ❯ selection marker sits on "Yes" for a cached switch.
 export function renderSwitchDialog(displayName = 'Fable 5', { yes = true } = {}) {
-  const y = yes ? '❯ 1. Yes, switch to ' : '  1. Yes, switch to ';
-  const n = yes ? '  2. No, go back' : '❯ 2. No, go back';
-  return `\x1b[2J\x1b[HSwitch model? This conversation is cached for the current model. ` +
-    `Switching to ${displayName} means the full history gets re-read.\r\n` +
+  const y = yes ? '  ❯ 1. Yes, switch to ' : '    1. Yes, switch to ';
+  const n = yes ? '    2. No, go back' : '  ❯ 2. No, go back';
+  return `\x1b[2J\x1b[H────────────────────────────\r\n` +
+    `  Switch model?\r\n` +
+    `  Your next response will be slower and use more tokens\r\n` +
+    `\r\n` +
+    `  This conversation is cached for the current model. Switching to ${displayName} means the full history ` +
+    `gets re-read on your\r\n  next message.\r\n` +
+    `\r\n` +
     `${y}${displayName}\r\n${n}`;
 }
 

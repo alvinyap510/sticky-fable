@@ -245,21 +245,27 @@ export function createDriver({
         return;
       }
       if (confirmPhase === 'await-stdout') {
+        // The `<local-command-stdout>` "Set model to <X> and saved as your
+        // default" IS the authoritative success signal, and it arrives
+        // autonomously within ~1s of the switch. Empirically (2.1.207,
+        // references/gate-findings.md) NO assistant turn follows a bare
+        // `/model` — the next `message.model` only appears once the USER sends
+        // another message. In auto mode the user is AFK by definition, so
+        // requiring an assistant event here would time out and FALSELY mark a
+        // successful restore as FAILED (latching notify-only for the whole
+        // session). So stdout-ok == MODEL_VERIFIED. A wrong-model assistant
+        // event that somehow arrives BEFORE stdout still fails closed.
         const outcome = modelCommandOutcome(evt);
         if (outcome === 'error') return fail('command rejected');
-        if (outcome === 'ok') confirmPhase = 'await-model';
-        return;
-      }
-      if (confirmPhase === 'await-model') {
-        const m = assistantModel(evt);
-        if (m === null) return;
-        if (m === pendingTarget) {
+        if (outcome === 'ok') {
           state = States.MODEL_VERIFIED;
           notifier.restoreVerified?.(pendingTarget);
           resetToWatching();
-        } else {
-          fail(`model is ${m}, expected ${pendingTarget}`);
+          return;
         }
+        const m = assistantModel(evt);
+        if (m !== null && m !== pendingTarget) fail(`model is ${m}, expected ${pendingTarget}`);
+        return;
       }
     },
 
@@ -294,6 +300,7 @@ export function createDriver({
             write,
             sawEcho: () => detector.sawEcho(target),
             switchDialogReady: () => detector.switchDialogReady(),
+            promptIdle: () => detector.isIdle(),
             isAborted: () => tok.aborted,
             now, delay, progress,
           },

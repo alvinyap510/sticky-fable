@@ -8,7 +8,12 @@ import { execFile } from 'node:child_process';
 // been validated against fixtures. Everything else runs unwatched — unless
 // the user explicitly opts in with STICKY_FABLE_ALLOW_UNTESTED=1
 // (environment-only config, consistent with A7).
-export const TESTED_VERSIONS = new Set(['2.1.204']);
+// Each entry has been empirically validated against real transcripts/TUI:
+//   2.1.204 — original round-2 validation (23 real fallback events).
+//   2.1.207 — Stage-2 gate validation on 2026-07-14 (references/gate-findings.md):
+//             fallback schema, /model footprint, assistant model, SessionStart,
+//             Stop/UserPromptSubmit hooks, and the cached-switch dialog geometry.
+export const TESTED_VERSIONS = new Set(['2.1.204', '2.1.207']);
 
 export function parseVersion(text) {
   const m = /(\d+)\.(\d+)\.(\d+)/.exec(text ?? '');

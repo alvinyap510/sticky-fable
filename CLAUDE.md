@@ -14,7 +14,9 @@ Do not claim "byte-for-byte" transparency — a nested PTY genuinely alters TTY 
 
 ## Authoritative design document
 
-**`references/PLAN_FINAL.md` is the authoritative, full design** (gitignored — local only). It synthesizes three review rounds, including empirical validation against real transcripts at claude CLI 2.1.204 (captured `model_refusal_fallback` payload, transcript layout, hook payloads, queue events). This file is the summary; when they disagree, PLAN_FINAL wins. Round-2/round-3 audit sources live in the session scratchpad and `references/`.
+**`references/PLAN_FINAL.md` is the authoritative, full design** (gitignored — local only). It synthesizes three review rounds, including empirical validation against real transcripts at claude CLI 2.1.204 (captured `model_refusal_fallback` payload, transcript layout, hook payloads, queue events) and a full Stage-2 empirical gate run at 2.1.207 (`references/gate-findings.md` — also gitignored). This file is the summary; when they disagree, PLAN_FINAL wins. Round-2/round-3 audit sources live in the session scratchpad and `references/`.
+
+**Stage 2 status (2026-07-14):** implemented AND empirically gate-validated at claude 2.1.207 on macOS. Three real blockers were found live and fixed: (1) the cached-switch dialog matcher window was too narrow for the real dialog geometry; (2) `dialogWaitMs` was shorter than the real ~4.5s dialog render latency; (3) MODEL_VERIFIED required a following assistant turn that never comes when the user is AFK — now `<local-command-stdout>` success verifies. A nested-Claude-Code guard was added (a nested child writes no persisted transcript). Default stays `notify`; `auto` is opt-in until the Linux + multi-terminal matrix is covered. See `references/gate-findings.md`.
 
 ## Repo layout
 

@@ -7,6 +7,17 @@ import { runSensed } from './sensed.js';
 import { runPty } from './pty/runner.js';
 import { spawnMirrored, ACTIVE_ENV } from './spawn-utils.js';
 
+// A nested Claude Code environment is signalled by CLAUDECODE plus the
+// child-session markers Claude Code exports to its subprocesses. A normal user
+// terminal (Terminal.app, iTerm, tmux, ssh) carries none of these.
+export function isNestedClaudeCode(env = process.env) {
+  return (
+    env.CLAUDECODE === '1' ||
+    typeof env.CLAUDE_CODE_ENTRYPOINT === 'string' ||
+    typeof env.CLAUDE_CODE_SESSION_ID === 'string'
+  );
+}
+
 export async function main(argv, env = process.env) {
   const notifier = createNotifier();
   const config = loadConfig(env);
@@ -27,6 +38,21 @@ export async function main(argv, env = process.env) {
     if (reason.includes('unwatched') || reason.startsWith('win32')) {
       notifier.warn(reason);
     }
+    return spawnMirrored(claudePath, argv, { ...env, [ACTIVE_ENV]: '1' });
+  }
+
+  // Interactive session, but running INSIDE another Claude Code session (e.g.
+  // launched from Claude Code's own terminal): the child claude then behaves as
+  // a nested session and does NOT persist a normal transcript, so sensors could
+  // never bind and detection would silently never fire. Empirically confirmed
+  // at 2.1.207 (references/gate-findings.md). Degrade to plain passthrough with
+  // one warning instead of pretending to watch. (Plain passthrough already
+  // exited above, so this only warns when we WOULD have tried to sense.)
+  if (isNestedClaudeCode(env)) {
+    notifier.warn(
+      'running inside another Claude Code session; the child writes no persisted ' +
+      'transcript, so fallback detection is unavailable. Running unwatched.',
+    );
     return spawnMirrored(claudePath, argv, { ...env, [ACTIVE_ENV]: '1' });
   }
 

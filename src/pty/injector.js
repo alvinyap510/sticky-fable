@@ -22,9 +22,19 @@ export const InjectResult = Object.freeze({
 });
 
 export async function injectModel(
-  { write, sawEcho, switchDialogReady, isAborted = () => false, now, delay, progress = {} },
+  {
+    write, sawEcho, switchDialogReady,
+    // True when the input box is idle AND empty. Used to detect an uncached /
+    // same-model switch that applied WITHOUT a dialog, so we can return promptly
+    // instead of waiting out the whole dialog window. Optional for older callers.
+    promptIdle = null,
+    isAborted = () => false, now, delay, progress = {},
+  },
   target,
-  { echoTimeoutMs = 4000, dialogWaitMs = 3000, dialogStableMs = 150, pollMs = 50 } = {},
+  // dialogWaitMs must comfortably exceed how long real claude takes to render
+  // the cached-switch dialog after submit: measured ~4.5s at 2.1.207, so 8000ms
+  // leaves margin on a loaded machine (Stage-2 gate finding).
+  { echoTimeoutMs = 4000, dialogWaitMs = 8000, dialogStableMs = 150, pollMs = 50 } = {},
 ) {
   // `progress` is mutated so the caller knows how far we got and can roll back
   // any stranded input-line text or an open dialog (review B1).
@@ -49,22 +59,33 @@ export async function injectModel(
   write('\r');
   progress.submitted = true;
 
-  // Phase 4: confirm the switch dialog only once it is COMPLETE and STABLE
-  // (fully rendered, "Yes" selected) for dialogStableMs. Otherwise the switch
-  // already applied without a dialog.
+  // Phase 4: a cached switch shows "Switch model?"; an uncached/same-model
+  // switch applies immediately with no dialog. Real claude 2.1.207 can take
+  // ~4.5s to render the dialog, and it leaves `/model <target>` in the input
+  // box until then — so the box is NOT idle-empty while we wait for the dialog.
+  // We therefore poll for EITHER a complete+stable dialog (→ confirm) OR a
+  // stable idle-empty prompt (→ the switch already applied, no dialog). Both
+  // require stability for dialogStableMs to defeat mid-render races.
   const dialogDeadline = now() + dialogWaitMs;
-  let stableSince = null;
+  let dialogStableSince = null;
+  let idleStableSince = null;
   while (now() < dialogDeadline) {
     if (isAborted()) return InjectResult.ABORTED;
     if (switchDialogReady()) {
-      if (stableSince === null) stableSince = now();
-      if (now() - stableSince >= dialogStableMs) {
+      idleStableSince = null;
+      if (dialogStableSince === null) dialogStableSince = now();
+      if (now() - dialogStableSince >= dialogStableMs) {
         if (isAborted()) return InjectResult.ABORTED;
         write('\r'); // default option is "Yes, switch to <target>"
         return InjectResult.CONFIRMED_DIALOG;
       }
+    } else if (promptIdle && promptIdle()) {
+      dialogStableSince = null;
+      if (idleStableSince === null) idleStableSince = now();
+      if (now() - idleStableSince >= dialogStableMs) return InjectResult.SUBMITTED;
     } else {
-      stableSince = null;
+      dialogStableSince = null;
+      idleStableSince = null;
     }
     await delay(pollMs);
   }

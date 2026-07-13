@@ -81,10 +81,16 @@ export function createPromptDetector({ cols = 120, rows = 32 } = {}) {
         if (rows[i].includes('Switch model?')) { titleIdx = i; break; }
       }
       if (titleIdx === -1) return false;
-      const region = rows.slice(titleIdx + 1, titleIdx + 6);
-      const yLocal = region.findIndex((r) => /\bYes, switch to\b/.test(r));
-      const nLocal = region.findIndex((r) => /\bNo, go back\b/.test(r));
-      if (yLocal === -1 || nLocal === -1 || yLocal >= nLocal) return false;
+      // The real 2.1.207 dialog puts a variable number of description lines
+      // (a "slower/more tokens" note + a cache warning that wraps to 1-2 lines,
+      // with blank spacers) between the title and the options — empirically 6
+      // rows to the "Yes" line. Scan a generous bounded window below the title,
+      // and require the two option rows to be ADJACENT to each other so stale
+      // or unrelated rows elsewhere can't compose a false dialog (review M6).
+      const region = rows.slice(titleIdx + 1, titleIdx + 14);
+      const yLocal = region.findIndex((r) => /\b(?:\d+\.\s*)?Yes, switch to\b/.test(r));
+      const nLocal = region.findIndex((r) => /\b(?:\d+\.\s*)?No, go back\b/.test(r));
+      if (yLocal === -1 || nLocal === -1 || nLocal !== yLocal + 1) return false;
       const yesSelected = region[yLocal].trimStart().startsWith(PROMPT_GLYPH);
       const noSelected = region[nLocal].trimStart().startsWith(PROMPT_GLYPH);
       return yesSelected && !noSelected;

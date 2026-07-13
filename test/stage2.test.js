@@ -54,6 +54,23 @@ test('detector: switch dialog ready only when complete with Yes selected', () =>
   assert.equal(d3.switchDialogReady(), false);
 });
 
+test('detector: real 2.1.207 cached-switch dialog (options 6 rows below title) is ready', () => {
+  // Regression for the Stage-2 gate finding: the real dialog interposes a
+  // note, a wrapped cache warning, and blank spacers between the title and the
+  // options, so a narrow title+5 scan window missed "Yes, switch to" entirely.
+  const d = createPromptDetector({ cols: 120, rows: 40 });
+  d.feed(
+    '\x1b[2J\x1b[H❯ /model claude-fable-5\r\n\r\n──────────\r\n' +
+    '  Switch model?\r\n' +
+    '  Your next response will be slower and use more tokens\r\n\r\n' +
+    '  This conversation is cached for the current model. Switching to Fable 5 means the full history gets re-read on your\r\n' +
+    '  next message.\r\n\r\n' +
+    '  ❯ 1. Yes, switch to Fable 5\r\n    2. No, go back',
+  );
+  assert.equal(d.switchDialogReady(), true);
+  assert.equal(d.looksLikeDialog(), true);
+});
+
 test('detector: split escape sequence across feeds is applied, not leaked', () => {
   const d = createPromptDetector();
   d.feed('\x1b[2J\x1b[H❯ \x1b[3'); // incomplete CSI at the end
@@ -249,17 +266,71 @@ test('driver: a draft input box (not idle) blocks the gate', async () => {
   assert.equal(h.writes.length, 0);
 });
 
-test('driver: wrong model after injection => FAILED + notify-only remainder', async () => {
+test('driver: stdout success verifies even with no following assistant turn (AFK)', async () => {
+  // The core auto-mode case: after a restore the user is idle, so NO assistant
+  // event follows. stdout-ok must verify on its own (gate finding: requiring an
+  // assistant turn falsely FAILED every AFK restore).
   const h = makeHarness();
   h.driver.onFallback({ originalModel: 'claude-fable-5' });
   h.driver.onTurnComplete();
   h.clk.delay(200); await h.driver.tick();
-  confirm(h.driver, 'claude-fable-5', { ok: true });
+  confirm(h.driver, 'claude-fable-5', { ok: true }); // caveat, cmd, stdout — no assistant event
+  assert.equal(h.driver.state, 'WATCHING');
+  assert.deepEqual(h.verified, ['claude-fable-5']);
+});
+
+test('driver: a wrong-model assistant event BEFORE stdout => FAILED + notify-only remainder', async () => {
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200); await h.driver.tick();
+  // command footprint puts us in await-stdout; a non-target assistant event
+  // arriving there (before any success stdout) fails closed.
+  const [caveat, cmd] = modelCommandEvents('claude-fable-5', { ok: true, sessionId: SESSION });
+  h.driver.onTranscriptEvent(caveat);
+  h.driver.onTranscriptEvent(cmd);
+  assert.equal(h.driver.state, 'COMMAND_ACCEPTED');
   h.driver.onTranscriptEvent(assistantEvent('claude-opus-4-8'));
   assert.equal(h.driver.state, 'FAILED');
   assert.equal(h.driver.failedForSession, true);
   h.driver.onFallback({ originalModel: 'claude-fable-5' });
   assert.equal(h.driver.state, 'FAILED');
+});
+
+test('driver: missing confirmation => FAILED on timeout (no blind retry)', async () => {
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200); await h.driver.tick(); // injects, enters RESTORING, sets confirmDeadline
+  assert.equal(h.driver.state, 'RESTORING');
+  // No confirmation events ever arrive. Advance past the default confirm window.
+  h.clk.delay(16000);
+  await h.driver.tick();
+  assert.equal(h.driver.state, 'FAILED');
+  assert.equal(h.driver.failedForSession, true);
+  assert.ok(h.failures.some((r) => /timed out/.test(r)));
+});
+
+test('driver: SIGTSTP (child suspend) cancels a pending restoration', () => {
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  assert.equal(h.driver.state, 'TURN_COMPLETE');
+  h.driver.onSuspend(); // Ctrl-Z / SIGTSTP
+  assert.equal(h.driver.state, 'WATCHING');
+  assert.ok(h.notes.some((n) => /cancelled .*suspend/i.test(n)));
+});
+
+test('driver: PreCompact regresses an armed restore but preserves session/pending (A2)', () => {
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5[1m]' });
+  h.driver.onTurnComplete();
+  assert.equal(h.driver.state, 'TURN_COMPLETE');
+  h.driver.onPreCompact(); // compaction churns the screen
+  // Regressed to pending (must re-satisfy the clean-prompt gate), NOT reset:
+  assert.equal(h.driver.state, 'FALLBACK_PENDING');
+  assert.equal(h.driver.pendingTarget, 'claude-fable-5[1m]'); // target preserved
+  assert.equal(h.driver.failedForSession, false);
 });
 
 test('driver: rejected command (stderr) => FAILED', async () => {

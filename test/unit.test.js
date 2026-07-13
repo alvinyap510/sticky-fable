@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
 import { classify } from '../src/classify.js';
+import { isNestedClaudeCode } from '../src/main.js';
 import { shellQuote } from '../src/hooks/inject.js';
 import { loadConfig, makeRestoreTarget, MODEL_PATTERN } from '../src/config.js';
 import { isEligibleFallback, summarizeFallback } from '../src/transcript/events.js';
@@ -32,6 +33,16 @@ test('classify: plain for subcommands, -p, help, non-tty, win32, conflicts', () 
   assert.equal(classify(['--settings=x.json'], tty).mode, 'plain');
   assert.equal(classify(['--bare'], tty).mode, 'plain');
   assert.equal(classify(['--', 'prompt'], tty).mode, 'plain');
+});
+
+test('isNestedClaudeCode: detects a nested Claude Code environment, not a plain shell', () => {
+  // Real user terminals carry none of these.
+  assert.equal(isNestedClaudeCode({}), false);
+  assert.equal(isNestedClaudeCode({ TERM: 'xterm-256color', SHELL: '/bin/zsh' }), false);
+  // Any of the nested-session markers Claude Code exports to subprocesses.
+  assert.equal(isNestedClaudeCode({ CLAUDECODE: '1' }), true);
+  assert.equal(isNestedClaudeCode({ CLAUDE_CODE_ENTRYPOINT: 'cli' }), true);
+  assert.equal(isNestedClaudeCode({ CLAUDE_CODE_SESSION_ID: 'abc' }), true);
 });
 
 test('shellQuote: survives hostile paths through a real POSIX shell', () => {
@@ -138,6 +149,35 @@ test('tailer: starts at EOF, buffers partial lines, recovers from truncation', a
   fs.appendFileSync(file, utf8.subarray(7));
   await waitFor(() => lines.length === 3);
   assert.equal(lines[2], '{"x":"é"}');
+
+  tailer.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('tailer: recovers when the file is REPLACED (new inode), no replay', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tailer-test-'));
+  const file = path.join(dir, 'x.jsonl');
+  fs.writeFileSync(file, 'ORIGINAL-LINE\n');
+
+  const lines = [];
+  const recoveries = [];
+  const tailer = createTailer(file, {
+    onLine: (l) => lines.push(l),
+    onRecovery: (r) => recoveries.push(r),
+    pollMs: 25,
+  });
+  await waitFor(() => tailer.bound);
+
+  // Replace the file with a brand-new inode carrying pre-existing content
+  // (e.g. an in-TUI /resume that rewrites the path). Must rebind at EOF and
+  // NOT replay the replacement's pre-existing content.
+  fs.rmSync(file);
+  fs.writeFileSync(file, 'PRE-EXISTING-IN-REPLACEMENT\n');
+  await waitFor(() => recoveries.some((r) => /replaced/.test(r)), 3000);
+  fs.appendFileSync(file, 'live-after-replace\n');
+  await waitFor(() => lines.includes('live-after-replace'));
+  assert.ok(!lines.includes('PRE-EXISTING-IN-REPLACEMENT'), 'replacement content must not replay');
+  assert.ok(!lines.includes('ORIGINAL-LINE'), 'original content must not replay');
 
   tailer.close();
   fs.rmSync(dir, { recursive: true, force: true });

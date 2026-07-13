@@ -26,10 +26,17 @@ const CLEAR = '\x1b[2J\x1b[H';
 const w = (s) => process.stdout.write(s);
 const paintIdle = (draft = '') => w(`${CLEAR}❯ ${draft}\r\n${IDLE_FOOTER}`);
 const paintBusy = () => w(`${CLEAR}❯ \r\n${BUSY_FOOTER}`);
+// Matches the real 2.1.207 cached-switch dialog layout: description lines and
+// blank spacers push the options 6 rows below the title.
 const paintDialog = (name) => w(
-  `${CLEAR}Switch model? This conversation is cached for the current model. ` +
-  `Switching to ${name} means the full history gets re-read.\r\n` +
-  `❯ 1. Yes, switch to ${name}\r\n  2. No, go back`,
+  `${CLEAR}────────────────────────────\r\n` +
+  `  Switch model?\r\n` +
+  `  Your next response will be slower and use more tokens\r\n` +
+  `\r\n` +
+  `  This conversation is cached for the current model. Switching to ${name} means the full history ` +
+  `gets re-read on your\r\n  next message.\r\n` +
+  `\r\n` +
+  `  ❯ 1. Yes, switch to ${name}\r\n    2. No, go back`,
 );
 
 const sessionId = crypto.randomUUID();

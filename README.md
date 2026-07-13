@@ -2,7 +2,7 @@
 
 > Know the moment a long-running Claude Code session silently drops off your chosen model — and (soon) switch it back automatically.
 
-**Status:** v0.1.x is **notify-only**: it detects safety-classifier model fallbacks and alerts you. Automatic restoration is designed (three review rounds, validated against real transcripts) and lands in Stage 2.
+**Status:** default is **notify-only** — it detects safety-classifier model fallbacks and alerts you. Automatic restoration (Stage 2) is **implemented and opt-in** via `STICKY_FABLE_MODE=auto`: it has been validated end-to-end against the real `claude` CLI (2.1.207) on macOS, but the default stays notify until the full platform + terminal matrix (Linux, more terminals) is covered.
 **Unofficial** — not affiliated with or endorsed by Anthropic.
 
 ## The problem
@@ -24,7 +24,7 @@ sticky-fable -p "do a thing"  # passes through to `claude -p ...`
 sticky-fable --resume         # you get the idea
 ```
 
-**The contract:** sticky-fable preserves normal Claude CLI behavior, adding only detection and notification. `claude` always runs with your terminal directly attached (inherited stdio — v0 uses **no PTY and has zero runtime dependencies**). The wrapper never consumes or rewrites your arguments; it appends one narrowly scoped instrumentation argument (a `--settings` file registering a session-binding hook) and only when you passed no `--settings` of your own.
+**The contract:** sticky-fable preserves normal Claude CLI behavior, adding only detection, notification, and (in `auto` mode) a single guarded `/model` restoration after a detected fallback. In the default notify mode `claude` runs with your terminal directly attached (inherited stdio, **no PTY, zero runtime dependencies**); `auto` mode runs it under a PTY via the **optional** `@lydell/node-pty` dependency (absent or unloadable → auto degrades to notify). The wrapper never consumes or rewrites your arguments; it appends one narrowly scoped instrumentation argument (a `--settings` file registering session-binding hooks) and only when you passed no `--settings` of your own.
 
 ### Execution modes
 
@@ -33,8 +33,9 @@ sticky-fable --resume         # you get the idea
 | Interactive TTY (macOS/Linux) | `claude` runs with inherited stdio + the fallback detector attached |
 | Non-interactive / piped (`-p`, redirects, subcommands, `--` present) | Direct inherited-stdio passthrough — no instrumentation at all |
 | Windows | Direct passthrough + one warning (detector and ConPTY support deferred); requires a native `claude` executable — `.cmd`-only installs are rejected with a clear error |
-| User passed `--settings` / `--bare` / `--safe-mode` | Direct passthrough + one warning (these disable or collide with the sensor hooks) |
-| Untested `claude` version | Runs unwatched + one warning — the tool never guesses an unverified transcript schema (override: `STICKY_FABLE_ALLOW_UNTESTED=1`) |
+| User passed `--settings` / `--bare` / `--safe-mode` | Direct passthrough + one warning (these disable or collide with the sensor hooks — repeated `--settings` is last-wins, so ours can't coexist with yours) |
+| Inside another Claude Code session | Direct passthrough + one warning — a nested `claude` writes no persisted transcript, so detection can't bind |
+| Untested `claude` version | Runs unwatched + one warning — the tool never guesses an unverified transcript schema (tested: 2.1.204, 2.1.207; override: `STICKY_FABLE_ALLOW_UNTESTED=1`) |
 
 ### How detection works
 
@@ -45,9 +46,11 @@ sticky-fable --resume         # you get the idea
 
 Because the classifier scores **per message**, re-asserting your model genuinely works: after `/model`, the same session keeps running on it. v0 makes sure you know *when* to do that; Stage 2 does it for you.
 
-## Planned: automatic restoration (Stage 2)
+## Automatic restoration (Stage 2 — implemented, opt-in)
 
-The design is complete and review-hardened, not yet shipped: a PTY layer with a guarded, echo-verified two-phase `/model` injection at a provably clean prompt (empty input box, drained message queue, no dialogs, full quiescence), restoring the exact `originalModel` the fallback displaced (so a `[1m]` session returns to 1M context), with confirmation from the transcript and strict no-retry rules. Until then, `STICKY_FABLE_MODE=auto` degrades to notify with a warning.
+Set `STICKY_FABLE_MODE=auto` to enable it. `claude` runs under a PTY (via the optional `@lydell/node-pty` dependency; if it can't load, auto degrades to notify). On a detected fallback, at a provably clean prompt (empty input box, drained message queue, no dialogs, full quiescence) the wrapper performs a guarded, echo-verified two-phase `/model` injection restoring the exact `originalModel` the fallback displaced (so a `[1m]` session returns to 1M context), confirms the switch from the transcript, and never blindly retries.
+
+Validated end-to-end against real `claude` 2.1.207 on macOS (`references/gate-findings.md`), including the real cached-conversation "Switch model?" dialog (geometry and its ~4.5s render latency), a safe stranded-text rollback on echo failure, and autonomous confirmation while you are away (the `<local-command-stdout>` success event verifies the switch without needing a new turn). The default stays `notify` until the same passes across Linux and additional terminals; until then auto is opt-in and degrades to notify on any unvalidated version or when the PTY backend is unavailable.
 
 ## Install
 
@@ -57,7 +60,7 @@ Supported: **macOS and Linux, Node ≥ 22** (Windows: passthrough only, no detec
 npm install -g sticky-fable   # or: npx sticky-fable
 ```
 
-Zero runtime dependencies; nothing compiles at install time. If the unscoped name is unavailable at publish time, this ships scoped — the installed command is still `sticky-fable`, though the install/`npx` invocation becomes `@<handle>/sticky-fable`.
+Notify mode has zero runtime dependencies. Auto mode uses one **optional** dependency (`@lydell/node-pty`) that ships per-platform prebuilt binaries with no install script — nothing compiles at install time, and if it is unavailable the wrapper still installs and runs (auto degrades to notify). If the unscoped name is unavailable at publish time, this ships scoped — the installed command is still `sticky-fable`, though the install/`npx` invocation becomes `@<handle>/sticky-fable`.
 
 ## Configuration (environment-only)
 
@@ -65,8 +68,8 @@ Zero runtime dependencies; nothing compiles at install time. If the unscoped nam
 
 | Variable | Behavior |
 | --- | --- |
-| `STICKY_FABLE_MODE` | `notify` (default). `auto` is reserved for Stage 2 and currently degrades to notify with a warning. |
-| `STICKY_FABLE_MODEL` | Reserved for Stage 2 (explicit restore-target override). Validated against a strict allowlist pattern (permits forms like `claude-fable-5[1m]`). |
+| `STICKY_FABLE_MODE` | `notify` (default). `auto` enables Stage 2 guarded auto-restore (needs a validated claude version + a working PTY backend; otherwise degrades to notify with a warning). |
+| `STICKY_FABLE_MODEL` | Explicit restore-target override (else the fallback's own `originalModel` is restored). Validated against a strict allowlist pattern (permits forms like `claude-fable-5[1m]`). |
 | `STICKY_FABLE_ALLOW_UNTESTED` | Set to `1` to run the detector on a `claude` version outside the tested allowlist. Default: untested versions run unwatched. |
 
 ## Guarantees & non-goals
