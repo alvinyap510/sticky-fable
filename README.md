@@ -2,7 +2,7 @@
 
 > Keep long-running Claude Code sessions pinned to Fable 5 — automatically switch back when a safety-classifier fallback silently drops you onto Opus.
 
-**Status:** pre-alpha, design locked, implementation in progress.
+**Status:** pre-alpha. Design reviewed (Claude Fable 5 + GPT 5.6 Sol cross-review), implementation in progress.
 **Unofficial** — not affiliated with or endorsed by Anthropic.
 
 ## The problem
@@ -15,24 +15,38 @@ This is confirmed, documented behavior, tracked by open feature requests in the 
 
 ## What it does
 
-`sticky-fable` is a **transparent wrapper** around the `claude` CLI. Every command, flag, and subcommand passes straight through unchanged:
+`sticky-fable` wraps the `claude` CLI:
 
 ```sh
-sticky-fable                  # interactive session, exactly like `claude`
+sticky-fable                  # interactive session, wrapped + watched
 sticky-fable update           # passes through to `claude update`
 sticky-fable -p "do a thing"  # passes through to `claude -p ...`
 sticky-fable --resume         # you get the idea
 ```
 
-The **one** behavioral difference: when the session falls back off Fable, sticky-fable notices and switches it back.
+**The contract:** sticky-fable preserves normal Claude CLI behavior for supported interactive sessions, except for notifications and a single guarded restoration command after a detected refusal fallback. All arguments belong to `claude` — the wrapper consumes none of them (its own config is environment-only, see below).
 
-### How it works
+### Execution modes
 
-1. Spawns `claude` inside a PTY and forwards your terminal 1:1 (stdin, output, resizes, exit codes).
-2. Watches the session transcript JSONL for the structured system event with subtype `model_refusal_fallback` — no fragile TUI text scraping.
-3. Waits until the TUI is back at the input prompt (injecting mid-generation gets keystrokes eaten), then injects `/model claude-fable-5` to restore Fable.
+| Invocation | Behavior |
+| --- | --- |
+| Interactive TTY | `claude` runs under a PTY with the fallback detector; guarded auto-restore (or notify, per config) |
+| Non-interactive / piped (`-p`, redirects, subcommands like `update`) | Plain spawn with inherited stdio — no PTY, no injection, exact passthrough |
+| Transcript binding ambiguous (concurrent sessions, unrecognized layout) | Detector degrades to **notify-only**; never injects into a session it can't positively identify |
+| Unrecognized `claude` version / event schema | Transparent passthrough plus one concise warning |
 
-The flagged turn itself already ran on Opus — that's unavoidable. But because the classifier scores **per message**, reasserting Fable genuinely works: the rest of the session continues on Fable instead of silently drifting for hours. That's the whole value proposition — protecting the *next* several hours of unflagged work.
+### How restoration works
+
+1. **Bind** to the exact session transcript JSONL for the wrapped process (by session identity, never by "most recently modified file"), and tail from EOF — pre-existing fallback events are never replayed.
+2. **Detect** the structured `model_refusal_fallback` system event in the transcript — no TUI text scraping for detection.
+3. **Wait for a clean prompt**: the TUI must be accepting input *and* no user input may be pending. If you type or paste anything while a restoration is armed, the restoration is cancelled and you get a notification instead — the wrapper will never submit, prepend to, or clear your draft.
+4. **Inject** `/model <target>` exactly once per fallback event, then **confirm** the switch from the transcript. No blind retries: if confirmation doesn't appear, it reports uncertainty and stops.
+
+```text
+WATCHING → FALLBACK_PENDING → TURN_COMPLETE → CLEAN_PROMPT_READY → RESTORING → CONFIRMED | FAILED
+```
+
+The flagged turn itself already ran on Opus — that's unavoidable and out of scope. But because the classifier scores **per message**, reasserting Fable genuinely works: the rest of the session continues on Fable instead of silently drifting for hours. That's the whole value proposition — protecting the *next* several hours of unflagged work.
 
 ## Install
 
@@ -42,18 +56,30 @@ npm install -g sticky-fable   # or: npx sticky-fable
 
 If the unscoped name is unavailable at publish time, this ships scoped (`@<handle>/sticky-fable`) — usage is identical.
 
-## Modes & configuration
+## Configuration (environment-only)
 
-| Option | Behavior |
+`claude` owns every CLI flag — `--model` already means something to Claude Code, so the wrapper deliberately takes **no** flags of its own:
+
+| Variable | Behavior |
 | --- | --- |
-| (default) | Detect fallback → auto-inject `/model` to restore Fable |
-| `--notify-only` | Detect and alert (terminal bell / notification), never inject keystrokes |
-| `--model <id>` / `STICKY_FABLE_MODEL` | Model to pin (default `claude-fable-5`) |
+| `STICKY_FABLE_MODEL` | Model to pin (default `claude-fable-5`) |
+| `STICKY_FABLE_MODE` | `auto` (default: detect → guarded inject) or `notify` (detect → alert only, never inject) |
+
+```sh
+STICKY_FABLE_MODE=notify sticky-fable --resume
+```
+
+## Guarantees & non-goals
+
+- Restoration triggers **only** on a detected fallback event. If *you* switch models with `/model`, sticky-fable respects that — it is not a continuous pinner and will not fight your choices.
+- One injection attempt per fallback event; any pending user input cancels it; ambiguity degrades to notify-only. When safety can't be established, it tells you instead of typing.
+- Transcript contents are never logged — they may contain sensitive session data.
 
 ## Caveats
 
-- **PTY injection is inherently timing-sensitive.** The wrapper only injects at prompt-ready, but a live agent turn can hold the prompt for a long time; restoration happens at the next idle point, not instantly.
-- **`node-pty` is a native dependency.** Prebuilt binaries cover common platforms; everything else is pure JS.
+- **Prompt-readiness detection is version-sensitive.** Fallback *detection* is structured JSONL, but knowing the TUI is at a clean prompt requires narrow inspection of terminal output — the one part of the wrapper that may need updating when Claude Code's TUI changes.
+- **A nested PTY is not byte-for-byte transparent** (TTY detection, signal handling, output chunking can differ subtly). That's why non-interactive invocations bypass the PTY entirely.
+- **`node-pty` is a native dependency.** Toolchain-free install depends on prebuilds covering your platform/Node combination; everything else is pure JS.
 - **Shelf life:** [#67009](https://github.com/anthropics/claude-code/issues/67009) proposes a native `refusalFallback: "sticky" | "retry-only"` setting. If Anthropic ships native auto-restore, this tool's core reason to exist evaporates — subscribe to that issue.
 - If your workload can be decomposed into discrete steps, a headless loop over `claude -p` with per-step model checks is even more robust than PTY injection. sticky-fable targets the case where you *can't* or *don't want to* decompose: one long interactive session.
 
