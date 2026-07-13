@@ -25,14 +25,20 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
 
   // Final bytes that neither move the cursor nor change cell contents, so an
   // unhandled one is a genuine no-op and must NOT taint trust: SGR (m), device
-  // reports (n,c), cursor style (q), scroll region (r — claude only resets it),
-  // window ops (t), and similar. Modes (h/l) are classified separately because
-  // alt-screen switches DO change what "the screen" is.
-  const SAFE_NOOP_FINALS = new Set(['m', 'n', 'c', 'q', 'r', 't', 'p', 'i', 'x']);
+  // reports (n,c), cursor style (q), window ops (t), and similar. `r`
+  // (DECSTBM), `h`/`l` (modes), and cursor/scroll ESC ops are classified
+  // explicitly below — NOT blanket-allowed (review fail-open).
+  const SAFE_NOOP_FINALS = new Set(['m', 'n', 'c', 'q', 't', 'p', 'i', 'x']);
   // Private-mode numbers that switch the alternate screen buffer: entering one
   // means our inline-screen proof is no longer valid.
-  const ALT_SCREEN_ENTER = new Set(['?1049', '?47', '?1047']);
-  const ALT_SCREEN_LEAVE = new Set(['?1049', '?47', '?1047']);
+  const ALT_SCREEN = new Set(['?1049', '?47', '?1047']);
+  // Private modes that do not affect the reconstructed grid (cursor visibility,
+  // synchronized update, bracketed paste, focus, mouse, cursor blink). Verified
+  // to be the complete set real claude 2.1.204 emits; anything else taints.
+  const SAFE_MODES = new Set([
+    '?25', '?2026', '?2004', '?1004', '?2031', '?12',
+    '?1000', '?1002', '?1003', '?1005', '?1006', '?1015',
+  ]);
 
   function blank(h, w) {
     return Array.from({ length: h }, () => Array(w).fill(' '));
@@ -106,11 +112,14 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
       if (end === -1) return rest.length < 512 ? -1 : rest.length;
       return end + (rest[end] === '\x07' ? 1 : 2);
     }
-    if ('()#'.includes(t)) return rest.length >= 3 ? 3 : -1; // charset select
-    if ('=>'.includes(t)) return 2; // keypad mode
-    if (t === '7') { savedCr = cr; savedCc = cc; return 2; } // DECSC
-    if (t === '8') { cr = savedCr; cc = savedCc; clampCursor(); return 2; } // DECRC
-    if (/[@-Z\\^_a-z]/.test(t)) return 2; // other simple ESC X
+    if ('()#'.includes(t)) return rest.length >= 3 ? 3 : -1; // charset select (no grid effect)
+    if ('=>'.includes(t)) return 2; // keypad mode (no grid effect)
+    if (t === '7') { savedCr = cr; savedCc = cc; return 2; } // DECSC (save cursor)
+    if (t === '8') { cr = savedCr; cc = savedCc; clampCursor(); return 2; } // DECRC (restore cursor)
+    if (t === '\x1b') return 1; // ESC ESC: consume one, reprocess the next
+    // Any other simple ESC op (IND/NEL/RI cursor+scroll, HTS, etc.) can move
+    // the cursor or scroll — fail closed rather than silently ignore it.
+    trusted = false;
     return 2;
   }
 
@@ -145,13 +154,24 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
       case '@': { const cnt = n || 1; for (let k = 0; k < cnt; k++) grid[cr].splice(cc, 0, ' '); grid[cr].length = width; break; } // ICH
       case 's': savedCr = cr; savedCc = cc; break; // SCP (ANSI save cursor)
       case 'u': cr = savedCr; cc = savedCc; break; // RCP (ANSI restore cursor)
+      case 'r': {
+        // DECSTBM. Per spec it homes the cursor. The margin-setting form (with
+        // params) alters scrolling in ways this model does not track — taint;
+        // the reset form (no params, as real claude uses) just homes.
+        if (m[1] === '') { cr = 0; cc = 0; } else { trusted = false; }
+        break;
+      }
       case 'h': case 'l': {
         // Modes. Alt-screen enter/leave changes what the screen is; leaving it
-        // (and full clears) restore a known state. Other modes (cursor vis,
-        // sync, paste, focus, mouse) are display-irrelevant no-ops.
+        // restores a known cleared state. Otherwise ONLY an allowlisted,
+        // grid-irrelevant private mode is a no-op; anything else taints.
         const p = m[1];
-        if (final === 'h' && ALT_SCREEN_ENTER.has(p)) { epoch++; trusted = false; }
-        else if (final === 'l' && ALT_SCREEN_LEAVE.has(p)) { grid = blank(height, width); cr = 0; cc = 0; epoch++; trusted = true; }
+        if (ALT_SCREEN.has(p)) {
+          if (final === 'h') { epoch++; trusted = false; }
+          else { grid = blank(height, width); cr = 0; cc = 0; epoch++; trusted = true; }
+        } else if (!SAFE_MODES.has(p)) {
+          trusted = false;
+        }
         break;
       }
       default:

@@ -47,9 +47,13 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     onInjectionEnd: resolveBufferedInput,
   });
 
+  let pendingSuspend = false;
+
   // After an injection transaction ends, either flush the buffered human input
   // (the screen was proven clean) or discard it and warn (review B1) — never
-  // flush Enter/paste into an unproven screen.
+  // flush Enter/paste into an unproven screen. A Ctrl-Z that arrived DURING the
+  // transaction is honored only now, after rollback, so we never suspend with a
+  // half-injected line on screen (review round-4 B1).
   function resolveBufferedInput(resolvedClean) {
     if (resolvedClean) {
       while (inputBuffer.length) pty.write(inputBuffer.shift());
@@ -57,6 +61,7 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
       inputBuffer.length = 0;
       notifier.note('input during a failed model-restore was not delivered; please re-enter it');
     }
+    if (pendingSuspend) { pendingSuspend = false; suspendSelf(); }
   }
 
   function bind(sessionId, transcriptPath) {
@@ -119,9 +124,16 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
 
   const onStdin = (data) => {
     // Interactive Ctrl-Z arrives as a raw byte (0x1a) in raw mode, not as
-    // SIGTSTP (review B2). Intercept it and suspend both child and wrapper.
-    if (!driver.injectionActive() && data.includes(0x1a)) {
-      suspendSelf();
+    // SIGTSTP (review B2). Intercept it — never forward or buffer it.
+    if (data.includes(0x1a)) {
+      if (driver.injectionActive()) {
+        // Abort the transaction and suspend only AFTER rollback completes, so
+        // we never stop with a half-injected line on screen (review-4 B1).
+        pendingSuspend = true;
+        driver.onUserActivity();
+      } else {
+        suspendSelf();
+      }
       return;
     }
     const human = containsHumanInput(data);

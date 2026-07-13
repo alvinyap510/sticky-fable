@@ -61,6 +61,30 @@ test('screen: save/restore cursor is applied (DECSC/DECRC)', () => {
   assert.ok(rows[2].includes('XY'), `expected XY on row 3, got: ${JSON.stringify(rows[2])}`);
 });
 
+test('screen: DECSTBM reset homes the cursor; margin form taints', () => {
+  const s1 = createScreen({ cols: 20, rows: 6 });
+  s1.feed('\x1b[3;5Hxx\x1b[r'); // reset scroll region -> cursor home
+  s1.feed('A'); // written at home (row0,col0)
+  assert.ok(s1.lines()[0].startsWith('A'));
+  const d = createPromptDetector({ cols: 20, rows: 6 });
+  d.feed('\x1b[1;1H❯ \x1b[2;1H⏸ ? for shortcuts');
+  assert.equal(d.isIdle(), true);
+  d.feed('\x1b[2;5r'); // margin-setting DECSTBM: not modeled -> taint
+  assert.equal(d.trusted(), false);
+});
+
+test('screen: an unsafe mode / cursor ESC op taints trust', () => {
+  const d = createPromptDetector({ cols: 20, rows: 6 });
+  d.feed('\x1b[1;1H❯ \x1b[2;1H⏸ ? for shortcuts');
+  assert.equal(d.isIdle(), true);
+  d.feed('\x1b[?7l'); // autowrap off: not in the safe allowlist -> taint
+  assert.equal(d.trusted(), false);
+  const d2 = createPromptDetector({ cols: 20, rows: 6 });
+  d2.feed('\x1b[1;1H❯ \x1b[2;1H⏸ ? for shortcuts');
+  d2.feed('\x1bM'); // reverse index (scroll): unhandled cursor op -> taint
+  assert.equal(d2.trusted(), false);
+});
+
 test('screen: entering the alternate screen taints trust until it is left', () => {
   const d = createPromptDetector({ cols: 40, rows: 6 });
   d.feed('\x1b[1;1H❯ \x1b[2;1H⏸ ? for shortcuts');
