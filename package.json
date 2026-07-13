@@ -18,6 +18,14 @@
   "scripts": {
     "test": "node --test test/unit.test.js test/integration.test.js"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alvinyap510/sticky-fable.git"
+  },
+  "bugs": {
+    "url": "https://github.com/alvinyap510/sticky-fable/issues"
+  },
+  "homepage": "https://github.com/alvinyap510/sticky-fable#readme",
   "keywords": [
     "claude",
     "claude-code",
