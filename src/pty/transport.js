@@ -67,6 +67,10 @@ export function createPtyTransport(backend, { file, args, cwd, env, cols = 80, r
     resize(c, r) {
       try { child.resize(c, r); } catch { /* child may have exited */ }
     },
+    // Backpressure (review M14): pause reading from the pty when stdout is
+    // congested, resume on drain. node-pty exposes pause/resume on the child.
+    pause() { try { child.pause?.(); } catch { /* ignore */ } },
+    resume() { try { child.resume?.(); } catch { /* ignore */ } },
     kill(signal) {
       try { child.kill(signal); } catch { /* already gone */ }
     },

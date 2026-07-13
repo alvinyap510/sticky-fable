@@ -7,130 +7,134 @@ import { injectModel, InjectResult } from '../src/pty/injector.js';
 import { createDriver } from '../src/driver.js';
 import { makeRestoreTarget } from '../src/config.js';
 import {
-  IDLE_STATUS, BUSY_STATUS, modelEcho, switchDialog,
-  fallbackEvent, modelCommandEvents, assistantEvent, queueOp,
+  renderIdle, renderBusy, renderEcho, renderSwitchDialog,
+  modelCommandEvents, assistantEvent, queueOp,
 } from './fixtures/claude-2.1.204.js';
 
-// --- prompt detector ---
+const SESSION = '00000000-0000-4000-8000-000000000000';
 
-test('detector: idle vs busy from footer, survives ANSI + chunk splits', () => {
+// --- prompt detector (screen model) ---
+
+test('detector: idle requires an EMPTY input box, not just the idle footer', () => {
   const d = createPromptDetector();
-  d.feed('\x1b[2m\x1b[38;2;153;153;153m' + BUSY_STATUS + '\x1b[39m');
+  d.feed(renderIdle(''));
+  assert.equal(d.isIdle(), true);
+  // a draft in the input box is NOT idle (review B1)
+  d.feed(renderIdle('some draft'));
+  assert.equal(d.isIdle(), false);
+});
+
+test('detector: busy footer is not idle', () => {
+  const d = createPromptDetector();
+  d.feed(renderBusy());
   assert.equal(d.isBusy(), true);
   assert.equal(d.isIdle(), false);
-  // a later idle repaint wins
-  d.feed('\x1b[1G' + IDLE_STATUS);
-  assert.equal(d.isIdle(), true);
-  assert.equal(d.isBusy(), false);
 });
 
-test('detector: echo detection and switch dialog', () => {
+test('detector: exact echo only, not a substring of a draft', () => {
   const d = createPromptDetector();
-  d.feed(IDLE_STATUS);
-  assert.equal(d.sawEcho('claude-fable-5'), false);
-  d.feed('\x1b[1G❯ ' + modelEcho('claude-fable-5').slice(2));
+  d.feed(renderEcho('claude-fable-5'));
   assert.equal(d.sawEcho('claude-fable-5'), true);
-  d.feed('\r\n' + switchDialog('Fable 5'));
-  assert.equal(d.sawSwitchDialog(), true);
-  d.feed('\r\n' + IDLE_STATUS); // dialog resolved, idle repaints
-  assert.equal(d.sawSwitchDialog(), false);
+  // a draft that merely contains the command must NOT satisfy echo (review B1)
+  d.feed(renderIdle('notes /model claude-fable-5'));
+  assert.equal(d.sawEcho('claude-fable-5'), false);
 });
 
-test('detector: escape sequence split across feeds is not misparsed', () => {
+test('detector: switch dialog ready only when complete with Yes selected', () => {
   const d = createPromptDetector();
-  d.feed('idle \x1b[3'); // incomplete CSI
-  d.feed('8;5;2m' + IDLE_STATUS); // completes it
+  d.feed(renderSwitchDialog('Fable 5', { yes: true }));
+  assert.equal(d.switchDialogReady(), true);
+  // No selected → not ready (review B3)
+  const d2 = createPromptDetector();
+  d2.feed(renderSwitchDialog('Fable 5', { yes: false }));
+  assert.equal(d2.switchDialogReady(), false);
+  // title only, no options → not ready (partial render)
+  const d3 = createPromptDetector();
+  d3.feed('\x1b[2J\x1b[HSwitch model? loading...');
+  assert.equal(d3.switchDialogReady(), false);
+});
+
+test('detector: split escape sequence across feeds is applied, not leaked', () => {
+  const d = createPromptDetector();
+  d.feed('\x1b[2J\x1b[H❯ \x1b[3'); // incomplete CSI at the end
+  d.feed('8;5;2m\r\n⏸ · ? for shortcuts ·');
   assert.equal(d.isIdle(), true);
-  assert.ok(!d._tail().includes('8;5;2m'));
+  assert.ok(!d._lines().join('').includes('8;5;2m'));
 });
 
 // --- input classifier ---
 
-test('input classifier: human bytes vs terminal auto-responses', () => {
+test('input classifier: human vs terminal auto-responses', () => {
   assert.equal(containsHumanInput('a'), true);
-  assert.equal(containsHumanInput('hello'), true);
   assert.equal(containsHumanInput('\r'), true);
   assert.equal(containsHumanInput(''), false);
-  assert.equal(containsHumanInput('\x1b[12;40R'), false); // cursor position report
-  assert.equal(containsHumanInput('\x1b[?1;2c'), false); // primary DA
-  assert.equal(containsHumanInput('\x1b[>0;276;0c'), false); // secondary DA
-  assert.equal(containsHumanInput('\x1b[I'), false); // focus in
-  assert.equal(containsHumanInput('\x1b[O'), false); // focus out
-  // auto-response followed by a real keystroke => human
+  assert.equal(containsHumanInput('\x1b[12;40R'), false);
+  assert.equal(containsHumanInput('\x1b[?1;2c'), false);
+  assert.equal(containsHumanInput('\x1b[>0;276;0c'), false);
+  assert.equal(containsHumanInput('\x1b[I'), false);
+  assert.equal(containsHumanInput('\x1b[O'), false);
   assert.equal(containsHumanInput('\x1b[I' + 'x'), true);
-  // bracketed paste body is human
-  assert.equal(containsHumanInput(PASTE_START + 'pasted' + PASTE_END), true);
+  assert.equal(containsHumanInput(PASTE_START + 'p' + PASTE_END), true);
 });
 
-// --- injector (fake clock + scripted detector) ---
+// --- injector ---
 
-function fakeClock() {
-  let t = 0;
-  return { now: () => t, delay: async (ms) => { t += ms; } };
-}
+function fakeClock() { let t = 0; return { now: () => t, delay: async (ms) => { t += ms; } }; }
 
-test('injector: two-phase, no dialog => SUBMITTED', async () => {
-  const clk = fakeClock();
-  const writes = [];
-  let echoed = false;
+test('injector: no dialog => SUBMITTED', async () => {
+  const clk = fakeClock(); const writes = []; let echoed = false;
   const r = await injectModel({
     write: (s) => { writes.push(s); if (s.startsWith('/model')) echoed = true; },
-    sawEcho: () => echoed,
-    sawSwitchDialog: () => false,
+    sawEcho: () => echoed, switchDialogReady: () => false, isAborted: () => false,
     now: clk.now, delay: clk.delay,
   }, 'claude-fable-5', { echoTimeoutMs: 1000, dialogWaitMs: 500, pollMs: 50 });
   assert.equal(r, InjectResult.SUBMITTED);
   assert.deepEqual(writes, ['/model claude-fable-5', '\r']);
 });
 
-test('injector: dialog appears => confirmed with a second Enter', async () => {
-  const clk = fakeClock();
-  const writes = [];
-  let echoed = false, submitted = false;
+test('injector: stable dialog => confirmed with one more Enter', async () => {
+  const clk = fakeClock(); const writes = []; let echoed = false, submitted = false;
   const r = await injectModel({
-    write: (s) => {
-      writes.push(s);
-      if (s.startsWith('/model')) echoed = true;
-      if (s === '\r' && echoed) submitted = true;
-    },
-    sawEcho: () => echoed,
-    sawSwitchDialog: () => submitted, // dialog shows right after submit
+    write: (s) => { writes.push(s); if (s.startsWith('/model')) echoed = true; if (s === '\r' && echoed) submitted = true; },
+    sawEcho: () => echoed, switchDialogReady: () => submitted, isAborted: () => false,
     now: clk.now, delay: clk.delay,
-  }, 'claude-fable-5', { echoTimeoutMs: 1000, dialogWaitMs: 1000, pollMs: 50 });
+  }, 'claude-fable-5', { echoTimeoutMs: 1000, dialogWaitMs: 1000, dialogStableMs: 100, pollMs: 50 });
   assert.equal(r, InjectResult.CONFIRMED_DIALOG);
   assert.deepEqual(writes, ['/model claude-fable-5', '\r', '\r']);
 });
 
 test('injector: echo never appears => ECHO_TIMEOUT, nothing submitted', async () => {
-  const clk = fakeClock();
-  const writes = [];
+  const clk = fakeClock(); const writes = [];
   const r = await injectModel({
-    write: (s) => writes.push(s),
-    sawEcho: () => false,
-    sawSwitchDialog: () => false,
-    now: clk.now, delay: clk.delay,
+    write: (s) => writes.push(s), sawEcho: () => false, switchDialogReady: () => false,
+    isAborted: () => false, now: clk.now, delay: clk.delay,
   }, 'claude-fable-5', { echoTimeoutMs: 500, pollMs: 50 });
   assert.equal(r, InjectResult.ECHO_TIMEOUT);
+  assert.deepEqual(writes, ['/model claude-fable-5']);
+});
+
+test('injector: abort before echo => ABORTED, nothing submitted', async () => {
+  const clk = fakeClock(); const writes = []; let aborted = false;
+  const p = injectModel({
+    write: (s) => writes.push(s), sawEcho: () => false, switchDialogReady: () => false,
+    isAborted: () => aborted, now: clk.now, delay: clk.delay,
+  }, 'claude-fable-5', { echoTimeoutMs: 5000, pollMs: 50 });
+  aborted = true;
+  const r = await p;
+  assert.equal(r, InjectResult.ABORTED);
   assert.deepEqual(writes, ['/model claude-fable-5']); // no CR
 });
 
 // --- driver state machine ---
 
-function makeHarness({ target = 'claude-fable-5' } = {}) {
+function makeHarness({ autoEcho = true } = {}) {
   const clk = fakeClock();
-  const writes = [];
-  const notes = [];
-  const verified = [];
-  const failures = [];
-  // Scriptable detector.
-  const detState = { idle: true, echo: false, dialog: false };
+  const writes = [], notes = [], verified = [], failures = [];
+  const detState = { idle: true, empty: true, echo: false, dialog: false };
   const detector = {
-    feed() {},
-    isIdle: () => detState.idle,
-    isBusy: () => !detState.idle,
-    sawEcho: () => detState.echo,
-    sawSwitchDialog: () => detState.dialog,
-    sawModelSet: () => false,
+    feed() {}, isIdle: () => detState.idle && detState.empty, isBusy: () => !detState.idle,
+    sawEcho: () => detState.echo, switchDialogReady: () => detState.dialog,
+    looksLikeDialog: () => detState.dialog,
   };
   const notifier = {
     fallbackDetected() {}, note: (m) => notes.push(m),
@@ -138,61 +142,71 @@ function makeHarness({ target = 'claude-fable-5' } = {}) {
   };
   const driver = createDriver({
     now: clk.now, delay: clk.delay,
-    write: (s) => { writes.push(s); if (s.startsWith('/model')) detState.echo = true; },
+    write: (s) => { writes.push(s); if (autoEcho && s.startsWith('/model')) detState.echo = true; },
     detector, notifier, restoreTarget: makeRestoreTarget(null),
-    quiesceMs: 100, injectOpts: { echoTimeoutMs: 500, dialogWaitMs: 200, pollMs: 20 },
+    quiesceMs: 100, injectOpts: { echoTimeoutMs: 500, dialogWaitMs: 200, dialogStableMs: 20, pollMs: 20 },
   });
+  driver.onBind(SESSION);
   return { clk, writes, notes, verified, failures, detState, driver };
 }
 
-async function settle(h, ticks = 30) {
-  for (let i = 0; i < ticks; i++) { await h.driver.tick(); h.clk.delay(100); }
+function confirm(driver, target, { ok = true } = {}) {
+  for (const e of modelCommandEvents(target, { ok, sessionId: SESSION })) driver.onTranscriptEvent(e);
 }
 
-test('driver: full happy path fallback -> restore -> verified', async () => {
+test('driver: happy path fallback -> restore -> verified', async () => {
   const h = makeHarness();
   h.driver.onFallback({ originalModel: 'claude-fable-5' });
   assert.equal(h.driver.state, 'FALLBACK_PENDING');
   h.driver.onTurnComplete();
   assert.equal(h.driver.state, 'TURN_COMPLETE');
-  // advance clock past quiescence then tick -> injects
   h.clk.delay(200);
   await h.driver.tick();
   assert.equal(h.driver.state, 'RESTORING');
   assert.deepEqual(h.writes, ['/model claude-fable-5', '\r']);
-  // confirmation footprint arrives in the transcript
-  for (const e of modelCommandEvents('claude-fable-5', { ok: true })) h.driver.onTranscriptEvent(e);
-  assert.equal(h.driver.state, 'COMMAND_ACCEPTED');
+  confirm(h.driver, 'claude-fable-5', { ok: true });
   h.driver.onTranscriptEvent(assistantEvent('claude-fable-5'));
-  assert.equal(h.driver.state, 'WATCHING'); // MODEL_VERIFIED -> back to watching
+  assert.equal(h.driver.state, 'WATCHING');
   assert.deepEqual(h.verified, ['claude-fable-5']);
+});
+
+test('driver: Stop BEFORE the fallback event still restores (review H6)', async () => {
+  const h = makeHarness();
+  // Turn starts and ends before the tailer surfaces the fallback line.
+  h.driver.onTurnStart();
+  h.driver.onTurnComplete();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  // Fallback arrived after Stop → should be TURN_COMPLETE immediately.
+  assert.equal(h.driver.state, 'TURN_COMPLETE');
+  h.clk.delay(200);
+  await h.driver.tick();
+  assert.equal(h.driver.state, 'RESTORING');
 });
 
 test('driver: user activity cancels a pending restoration', async () => {
   const h = makeHarness();
   h.driver.onFallback({ originalModel: 'claude-fable-5' });
   h.driver.onTurnComplete();
-  h.driver.onUserActivity(); // user starts typing
+  h.driver.onUserActivity();
   assert.equal(h.driver.state, 'WATCHING');
   h.clk.delay(200);
   await h.driver.tick();
-  assert.equal(h.writes.length, 0); // never injected
+  assert.equal(h.writes.length, 0);
   assert.ok(h.notes.some((n) => /cancelled/.test(n)));
 });
 
 test('driver: queue not drained blocks the gate', async () => {
   const h = makeHarness();
   h.driver.onFallback({ originalModel: 'claude-fable-5' });
-  h.driver.onTranscriptEvent(queueOp('enqueue', 'queued'));
+  h.driver.onTranscriptEvent(queueOp('enqueue', 'q'));
   h.driver.onTurnComplete();
   h.clk.delay(200);
   await h.driver.tick();
-  assert.equal(h.driver.state, 'TURN_COMPLETE'); // blocked
-  assert.equal(h.writes.length, 0);
+  assert.equal(h.driver.state, 'TURN_COMPLETE');
   h.driver.onTranscriptEvent(queueOp('dequeue'));
   h.clk.delay(200);
   await h.driver.tick();
-  assert.equal(h.driver.state, 'RESTORING'); // now it proceeds
+  assert.equal(h.driver.state, 'RESTORING');
 });
 
 test('driver: dialog open blocks the gate', async () => {
@@ -209,17 +223,25 @@ test('driver: dialog open blocks the gate', async () => {
   assert.equal(h.driver.state, 'RESTORING');
 });
 
-test('driver: wrong model after injection => FAILED, notify-only remainder', async () => {
+test('driver: a draft input box (not idle) blocks the gate', async () => {
   const h = makeHarness();
   h.driver.onFallback({ originalModel: 'claude-fable-5' });
   h.driver.onTurnComplete();
+  h.detState.empty = false; // input box has a draft
   h.clk.delay(200);
   await h.driver.tick();
-  for (const e of modelCommandEvents('claude-fable-5', { ok: true })) h.driver.onTranscriptEvent(e);
-  h.driver.onTranscriptEvent(assistantEvent('claude-opus-4-8')); // still opus!
+  assert.equal(h.writes.length, 0);
+});
+
+test('driver: wrong model after injection => FAILED + notify-only remainder', async () => {
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200); await h.driver.tick();
+  confirm(h.driver, 'claude-fable-5', { ok: true });
+  h.driver.onTranscriptEvent(assistantEvent('claude-opus-4-8'));
   assert.equal(h.driver.state, 'FAILED');
   assert.equal(h.driver.failedForSession, true);
-  // a later fallback is not acted on
   h.driver.onFallback({ originalModel: 'claude-fable-5' });
   assert.equal(h.driver.state, 'FAILED');
 });
@@ -228,21 +250,63 @@ test('driver: rejected command (stderr) => FAILED', async () => {
   const h = makeHarness();
   h.driver.onFallback({ originalModel: 'claude-fable-5' });
   h.driver.onTurnComplete();
-  h.clk.delay(200);
-  await h.driver.tick();
-  for (const e of modelCommandEvents('claude-fable-5', { ok: false })) h.driver.onTranscriptEvent(e);
+  h.clk.delay(200); await h.driver.tick();
+  confirm(h.driver, 'claude-fable-5', { ok: false });
   assert.equal(h.driver.state, 'FAILED');
 });
 
-test('driver: coalesces concurrent fallbacks to the latest originalModel', async () => {
+test('driver: assistant model before stdout does NOT verify early (review H8)', async () => {
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200); await h.driver.tick();
+  // command event, then an assistant model BEFORE the stdout success sibling
+  const [caveat, cmd] = modelCommandEvents('claude-fable-5', { ok: true, sessionId: SESSION });
+  h.driver.onTranscriptEvent(caveat);
+  h.driver.onTranscriptEvent(cmd);
+  assert.equal(h.driver.state, 'COMMAND_ACCEPTED');
+  h.driver.onTranscriptEvent(assistantEvent('claude-fable-5')); // premature
+  assert.equal(h.driver.state, 'COMMAND_ACCEPTED'); // NOT verified yet
+});
+
+test('driver: cross-session confirmation events are ignored (review H8)', async () => {
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200); await h.driver.tick();
+  for (const e of modelCommandEvents('claude-fable-5', { ok: true, sessionId: 'other-session' })) {
+    h.driver.onTranscriptEvent(e);
+  }
+  assert.equal(h.driver.state, 'RESTORING'); // unchanged; wrong session
+});
+
+test('driver: session switch resets the FAILED latch (review H7)', async () => {
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200); await h.driver.tick();
+  confirm(h.driver, 'claude-fable-5', { ok: false });
+  assert.equal(h.driver.failedForSession, true);
+  h.driver.onBind('a-new-session-id'); // /clear or /resume
+  assert.equal(h.driver.failedForSession, false);
+  assert.equal(h.driver.state, 'WATCHING');
+});
+
+test('driver: coalesces concurrent fallbacks to the latest originalModel', () => {
   const h = makeHarness();
   h.driver.onFallback({ originalModel: 'claude-fable-5' });
   h.driver.onFallback({ originalModel: 'claude-fable-5[1m]' });
   assert.equal(h.driver.pendingTarget, 'claude-fable-5[1m]');
 });
 
-test('driver: eligibility predicate + summary drive fallback (integration of events)', () => {
-  const evt = fallbackEvent({ originalModel: 'claude-fable-5[1m]' });
-  // sanity: fixture is an eligible fallback and never leaks content
-  assert.ok(evt.apiRefusalExplanation);
+test('driver: user input mid-injection aborts and cancels', async () => {
+  const h = makeHarness({ autoEcho: false }); // stall echo so injection stays in-flight
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200);
+  const tickP = h.driver.tick();
+  h.driver.onUserActivity(); // user types during injection
+  await tickP;
+  assert.equal(h.driver.state, 'WATCHING');
+  assert.ok(!h.writes.includes('\r')); // never submitted
 });

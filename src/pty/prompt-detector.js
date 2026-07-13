@@ -1,110 +1,93 @@
-// Prompt detector (PLAN_FINAL A3, the one version-sensitive component).
+import { createScreen } from './screen.js';
+
+// Prompt detector (PLAN_FINAL A3, the one version-sensitive component), now
+// backed by a real screen model rather than a text-history tail — so it can
+// prove the input box is empty and the echo is exact (review B1/B3/B4).
 //
-// Consumes PTY output incrementally and maintains a best-effort view of
-// whether the TUI is at an idle, empty input prompt. It keeps a bounded tail
-// of ANSI-stripped visible text (claude repaints the footer constantly, so the
-// recent tail always contains the current status line) and matches stable text
-// tokens captured from real claude 2.1.204:
+// Stable text signatures captured from real claude 2.1.204:
+//   busy footer  : "esc to interrupt"
+//   idle footer  : "? for shortcuts"
+//   input prompt : a line beginning with the "❯" glyph
+//   switch dialog: "Switch model?" + "1. Yes, switch to <t>" + "2. No, go back"
 //
-//   busy  → footer contains "esc to interrupt"
-//   idle  → footer contains "? for shortcuts"
-//
-// This is deliberately conservative: readiness is only asserted on a positive
-// idle match with no busy marker. Anything ambiguous reads as "not ready", so
-// the driver falls back to waiting/notify rather than injecting. The Stop hook
-// remains the authoritative turn-complete signal; this corroborates and adds
-// the "input box empty" check that hooks cannot provide.
+// Everything is a positive match on the CURRENT reconstructed screen; anything
+// ambiguous reads as not-ready so the driver waits or degrades to notify.
 
 const BUSY_MARKER = 'esc to interrupt';
 const IDLE_MARKER = '? for shortcuts';
-// A REAL model switch on a cached conversation pops this confirmation dialog
-// (empirically, Opus→Fable — exactly the restore case). "Yes, switch" is the
-// default-highlighted option, so confirming needs one more Enter. Detected so
-// the injector confirms deliberately instead of blindly double-pressing Enter.
-const SWITCH_DIALOG_MARKER = 'Switch model?';
-const TAIL_LIMIT = 8192; // enough to hold several repaints of the footer region
+const PROMPT_GLYPH = '❯';
 
-// Strip the ANSI/control noise that would otherwise hide the text tokens.
-// Incremental-safe: a sequence split across chunks stays in the pending buffer.
-const CSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-const OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
-const OTHER_ESC = /\x1b[()#][0-9A-Za-z]|\x1b[=>]|\x1b[A-Za-z]/g;
+export function createPromptDetector({ cols = 120, rows = 32 } = {}) {
+  const screen = createScreen({ cols, rows });
 
-// Does `frag` (which starts with ESC) begin with a COMPLETE escape sequence?
-// Used to decide whether a trailing fragment is a whole sequence to strip now
-// or an incomplete one to defer to the next feed.
-function startsWithCompleteEscape(frag) {
-  return (
-    /^\x1b\[[0-9;?]*[ -/]*[@-~]/.test(frag) || // CSI
-    /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.test(frag) || // OSC
-    /^\x1b[()#][0-9A-Za-z]/.test(frag) || // charset select
-    /^\x1b[=>]/.test(frag) || // keypad mode
-    /^\x1b[A-Za-z]/.test(frag) // simple ESC letter
-  );
-}
-
-export function createPromptDetector() {
-  let pending = ''; // holds a possibly-incomplete trailing escape sequence
-  let tail = ''; // ANSI-stripped visible tail
-
-  function feed(chunk) {
-    const s = pending + (typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
-    // If the chunk ends mid-escape, hold the fragment back for the next feed.
-    const lastEsc = s.lastIndexOf('\x1b');
-    let usable = s;
-    pending = '';
-    if (lastEsc !== -1) {
-      const frag = s.slice(lastEsc);
-      // Defer only a genuinely incomplete trailing escape sequence.
-      if (!startsWithCompleteEscape(frag)) {
-        usable = s.slice(0, lastEsc);
-        pending = frag;
-        if (pending.length > 64) pending = ''; // runaway guard: drop it
-      }
+  // The input line: the last screen row that starts with the prompt glyph.
+  function inputLine() {
+    const rows = screen.lines();
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const t = rows[i].trimStart();
+      if (t.startsWith(PROMPT_GLYPH)) return t.slice(PROMPT_GLYPH.length).trim();
     }
-    const visible = usable
-      .replace(OSC, '')
-      .replace(CSI, '')
-      .replace(OTHER_ESC, '')
-      .replace(/[\x00-\x08\x0e-\x1f\x7f]/g, '');
-    tail = (tail + visible).slice(-TAIL_LIMIT);
+    return null;
+  }
+
+  function footerIsIdle() {
+    const joined = screen.lines().join('\n');
+    const idleAt = joined.lastIndexOf(IDLE_MARKER);
+    const busyAt = joined.lastIndexOf(BUSY_MARKER);
+    return idleAt !== -1 && idleAt > busyAt;
   }
 
   return {
-    feed,
-    // Idle + empty prompt: idle marker present and busy marker absent in the
-    // recent tail. (claude reprints the whole footer each repaint, so the most
-    // recent marker wins by position.)
+    feed: (chunk) => screen.feed(chunk),
+    resize: (c, r) => screen.resize(c, r),
+
+    // Idle AND empty input box: footer says idle, and the prompt line has no
+    // user content. This is the gate's positive readiness signal.
     isIdle() {
-      const idleAt = tail.lastIndexOf(IDLE_MARKER);
-      const busyAt = tail.lastIndexOf(BUSY_MARKER);
-      if (idleAt === -1) return false;
-      return busyAt < idleAt;
+      if (!footerIsIdle()) return false;
+      const line = inputLine();
+      return line === '' || line === null ? line === '' : false;
     },
     isBusy() {
-      const idleAt = tail.lastIndexOf(IDLE_MARKER);
-      const busyAt = tail.lastIndexOf(BUSY_MARKER);
+      const joined = screen.lines().join('\n');
+      const idleAt = joined.lastIndexOf(IDLE_MARKER);
+      const busyAt = joined.lastIndexOf(BUSY_MARKER);
       return busyAt !== -1 && busyAt > idleAt;
     },
-    // Did the exact injected command echo appear at the input prompt? Used by
-    // the two-phase injector before sending the carriage return (A4).
+
+    // The input line currently shows EXACTLY `/model <target>` and nothing
+    // else (proves no draft was prepended). Used for phase-2 echo verify.
     sawEcho(target) {
-      return tail.includes(`/model ${target}`);
+      return inputLine() === `/model ${target}`;
     },
-    // Is the "Switch model?" confirmation dialog currently the latest state?
-    // (Appears only for a real, cached model change.)
-    sawSwitchDialog() {
-      const dlgAt = tail.lastIndexOf(SWITCH_DIALOG_MARKER);
-      if (dlgAt === -1) return false;
-      // Superseded once the idle footer repaints after it.
-      return tail.lastIndexOf(IDLE_MARKER) < dlgAt;
+
+    // A COMPLETE, unambiguous switch-confirmation dialog with the "Yes, switch"
+    // option currently selected (❯ marker on the Yes line, not the No line).
+    // The dialog shows the model's DISPLAY name ("Fable 5"), not its id, so we
+    // verify structure + selection rather than the target string; correlation
+    // to our target comes from buffering user input during our own injection.
+    // Requiring all parts present stops a partial render from triggering a CR.
+    switchDialogReady() {
+      const rows = screen.lines();
+      const joined = rows.join('\n');
+      if (!joined.includes('Switch model?')) return false;
+      const yesIdx = rows.findIndex((r) => /\bYes, switch to\b/.test(r));
+      const noIdx = rows.findIndex((r) => /\bNo, go back\b/.test(r));
+      if (yesIdx === -1 || noIdx === -1 || yesIdx === noIdx) return false;
+      const yesSelected = rows[yesIdx].trimStart().startsWith(PROMPT_GLYPH);
+      const noSelected = rows[noIdx].trimStart().startsWith(PROMPT_GLYPH);
+      return yesSelected && !noSelected;
     },
-    // Confirmation stdout line, for corroborating a successful switch via TUI.
-    sawModelSet(target) {
-      return /Set model to /.test(tail);
+
+    // Any dialog-ish state at all (used to hold the gate). Broader than the
+    // switch dialog: any non-idle, non-busy modal content.
+    looksLikeDialog() {
+      const joined = screen.lines().join('\n');
+      return joined.includes('Switch model?') ||
+        /\b1\.\s|\bEsc to cancel\b|\bYes\b.*\bNo\b/.test(joined) && !footerIsIdle();
     },
-    _tail() {
-      return tail;
-    },
+
+    epoch() { return screen.epoch; },
+    _lines: () => screen.lines(),
   };
 }

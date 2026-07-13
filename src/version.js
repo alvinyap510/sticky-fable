@@ -24,8 +24,19 @@ export function resolveVersion(claudePath, { timeoutMs = 10_000 } = {}) {
   });
 }
 
+// Detector/notify compatibility: may be relaxed with STICKY_FABLE_ALLOW_UNTESTED
+// for schema experimentation (notify-only carries no injection risk).
 export function sensorsSupported(version, env = process.env) {
   if (!version) return false;
   if (TESTED_VERSIONS.has(version.raw)) return true;
   return env.STICKY_FABLE_ALLOW_UNTESTED === '1';
+}
+
+// Actuator compatibility (auto-injection): version-sensitive prompt/dialog
+// parsing must be exactly validated (review H9). The detector escape hatch
+// does NOT enable it; a separate, explicitly dangerous override is required.
+export function actuatorSupported(version, env = process.env) {
+  if (!version) return false;
+  if (TESTED_VERSIONS.has(version.raw)) return true;
+  return env.STICKY_FABLE_DANGEROUSLY_ALLOW_UNTESTED_ACTUATOR === '1';
 }

@@ -50,6 +50,7 @@ test('e2e: auto-restore drives a real PTY from fallback to verified', async () =
     onWarn: () => {},
     onSessionStart({ sessionId, transcriptPath }) {
       boundSession = sessionId;
+      driver.onBind(sessionId);
       tailer?.close();
       tailer = createTailer(transcriptPath, {
         pollMs: 100,
@@ -65,7 +66,7 @@ test('e2e: auto-restore drives a real PTY from fallback to verified', async () =
     },
     onEvent({ name }) {
       if (name === 'Stop') driver.onTurnComplete();
-      else if (name === 'UserPromptSubmit') driver.onUserActivity();
+      else if (name === 'UserPromptSubmit') { driver.onTurnStart(); driver.onUserActivity(); }
       else if (name === 'Notification') driver.setDialogOpen(true);
     },
   });

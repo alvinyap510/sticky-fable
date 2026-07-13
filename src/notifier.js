@@ -20,6 +20,8 @@ const MAX_NOTES = 20;
 export function createNotifier({ out = process.stderr } = {}) {
   const seen = [];
   const notes = [];
+  let verifiedRestores = 0; // successful auto-restores this run
+  let unresolved = 0; // fallbacks NOT known to be auto-restored
 
   function pushNote(message) {
     const clean = sanitize(message);
@@ -31,10 +33,13 @@ export function createNotifier({ out = process.stderr } = {}) {
   return {
     fallbackDetected(summary) {
       seen.push(summary);
+      unresolved++;
       // BEL: no visible characters, safe while the TUI owns the screen.
       out.write('\x07');
     },
     restoreVerified(target) {
+      verifiedRestores++;
+      if (unresolved > 0) unresolved--;
       pushNote(`auto-restored model to ${target}`);
     },
     restoreFailed(target, reason) {
@@ -51,11 +56,17 @@ export function createNotifier({ out = process.stderr } = {}) {
         for (const s of seen) {
           lines.push(`  ${sanitize(s.timestamp ?? '?', 32)}  ${sanitize(s.originalModel, 70)} -> ${sanitize(s.fallbackModel, 70)}`);
         }
-        const last = seen[seen.length - 1];
-        lines.push(
-          '  The session may have continued on the fallback model.',
-          `  Re-assert with: /model ${sanitize(last.originalModel, 70)}`,
-        );
+        if (verifiedRestores > 0) {
+          lines.push(`  Auto-restored ${verifiedRestores} time(s).`);
+        }
+        // Only nudge manual re-assertion if something was NOT auto-restored.
+        if (unresolved > 0) {
+          const last = seen[seen.length - 1];
+          lines.push(
+            '  The session may have continued on the fallback model.',
+            `  Re-assert with: /model ${sanitize(last.originalModel, 70)}`,
+          );
+        }
       }
       if (notes.length > 0) {
         lines.push(...notes.map((n) => `sticky-fable: ${n}`));

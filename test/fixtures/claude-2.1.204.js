@@ -1,29 +1,41 @@
 // Synthetic fixtures modeled on real claude 2.1.204 behavior captured under a
 // PTY. NO real session content — TUI chrome and schema-shaped events only.
 // Every field name/shape here was observed empirically; values are invented.
+//
+// The TUI helpers render into a terminal-screen model (CR/LF placed), so the
+// screen-based prompt detector reconstructs the same input line / footer /
+// dialog it would from real claude output.
 
-// Footer status line: the one TUI-parsed signal. `esc to interrupt` ⇒ a turn
-// is running; `? for shortcuts` ⇒ idle. Rendered with 24-bit color + cursor
-// moves in reality; the detector matches on the stable text tokens.
-export const IDLE_STATUS = '⏸ manual mode on · ? for shortcuts · ← for agents ◉ xhigh · /effort';
-export const BUSY_STATUS = '⏸ manual mode on · esc to interrupt · ← for agents ◉ xhigh · /effort';
+const IDLE_FOOTER = '⏸ manual mode on · ? for shortcuts · ← for agents ◉ xhigh · /effort';
+const BUSY_FOOTER = '⏸ manual mode on · esc to interrupt · ← for agents ◉ xhigh · /effort';
 
-// The empty input box: the ❯ prompt glyph followed by no content.
-export const IDLE_PROMPT_GLYPH = '❯';
+// A full idle frame: an empty input prompt line, then the idle footer.
+export function renderIdle(draft = '') {
+  return `\x1b[2J\x1b[H❯ ${draft}\r\n${IDLE_FOOTER}`;
+}
+// A busy frame: prompt line + the "esc to interrupt" footer.
+export function renderBusy() {
+  return `\x1b[2J\x1b[H❯ \r\n${BUSY_FOOTER}`;
+}
+// The input line showing exactly a typed `/model <target>` (phase-1 echo).
+export function renderEcho(target) {
+  return `\x1b[2J\x1b[H❯ /model ${target}\r\n${IDLE_FOOTER}`;
+}
+// The "Switch model?" confirmation dialog, options on separate lines with the
+// ❯ selection marker on "Yes" (as real claude renders a cached switch).
+export function renderSwitchDialog(displayName = 'Fable 5', { yes = true } = {}) {
+  const y = yes ? '❯ 1. Yes, switch to ' : '  1. Yes, switch to ';
+  const n = yes ? '  2. No, go back' : '❯ 2. No, go back';
+  return `\x1b[2J\x1b[HSwitch model? This conversation is cached for the current model. ` +
+    `Switching to ${displayName} means the full history gets re-read.\r\n` +
+    `${y}${displayName}\r\n${n}`;
+}
 
-// Phase-1 echo of a no-CR `/model <target>` write (ANSI stripped).
+// Legacy string constants (still used by a couple of assertions).
+export const IDLE_STATUS = IDLE_FOOTER;
+export const BUSY_STATUS = BUSY_FOOTER;
 export const modelEcho = (target) => `❯ /model ${target}`;
-
-// Post-CR success line (ANSI stripped).
 export const modelStdout = 'Set model to Fable 5 and saved as your default for new sessions';
-
-// The confirmation dialog for a REAL model switch on a cached conversation
-// (ANSI stripped, condensed). Option 1 "Yes, switch" is default-highlighted.
-export const switchDialog = (target) =>
-  `Switch model? Your next response will be slower and use more tokens ` +
-  `This conversation is cached for the current model. Switching to ${target} ` +
-  `means the full history gets re-read on your next message. ` +
-  `❯ 1. Yes, switch to ${target}   2. No, go back`;
 
 // --- transcript events (one JSON object per line in a real .jsonl) ---
 
@@ -43,51 +55,42 @@ export const fallbackEvent = (over = {}) => ({
   ...over,
 });
 
+const SESSION = '00000000-0000-4000-8000-000000000000';
+
 // The /model command footprint: three consecutive `user` events.
-export const modelCommandEvents = (target, { ok = true } = {}) => [
+export const modelCommandEvents = (target, { ok = true, sessionId = SESSION } = {}) => [
   {
-    type: 'user',
-    isSidechain: false,
+    type: 'user', isSidechain: false, sessionId,
     message: { role: 'user', content: '<local-command-caveat>Caveat: local command output.</local-command-caveat>' },
-    uuid: '22222222-2222-4222-8222-222222222222',
-    timestamp: '2026-01-01T00:00:01.000Z',
+    uuid: '22222222-2222-4222-8222-222222222222', timestamp: '2026-01-01T00:00:01.000Z',
   },
   {
-    type: 'user',
-    isSidechain: false,
+    type: 'user', isSidechain: false, sessionId,
     message: {
       role: 'user',
       content: `<command-name>/model</command-name> <command-message>model</command-message> <command-args>${target}</command-args>`,
     },
-    uuid: '33333333-3333-4333-8333-333333333333',
-    timestamp: '2026-01-01T00:00:01.100Z',
+    uuid: '33333333-3333-4333-8333-333333333333', timestamp: '2026-01-01T00:00:01.100Z',
   },
   {
-    type: 'user',
-    isSidechain: false,
+    type: 'user', isSidechain: false, sessionId,
     message: {
       role: 'user',
       content: ok
         ? '<local-command-stdout>Set model to Fable 5 and saved as your default for new sessions</local-command-stdout>'
         : '<local-command-stderr>Unknown model</local-command-stderr>',
     },
-    uuid: '44444444-4444-4444-8444-444444444444',
-    timestamp: '2026-01-01T00:00:01.200Z',
+    uuid: '44444444-4444-4444-8444-444444444444', timestamp: '2026-01-01T00:00:01.200Z',
   },
 ];
 
-export const assistantEvent = (model) => ({
-  type: 'assistant',
-  isSidechain: false,
+export const assistantEvent = (model, { sessionId = SESSION } = {}) => ({
+  type: 'assistant', isSidechain: false, sessionId,
   message: { role: 'assistant', model, stop_reason: 'end_turn', content: [] },
-  uuid: '55555555-5555-4555-8555-555555555555',
-  timestamp: '2026-01-01T00:00:02.000Z',
+  uuid: '55555555-5555-4555-8555-555555555555', timestamp: '2026-01-01T00:00:02.000Z',
 });
 
 export const queueOp = (operation, content) => ({
-  type: 'queue-operation',
-  operation,
-  sessionId: '00000000-0000-4000-8000-000000000000',
-  ...(content ? { content } : {}),
-  timestamp: '2026-01-01T00:00:03.000Z',
+  type: 'queue-operation', operation, sessionId: SESSION,
+  ...(content ? { content } : {}), timestamp: '2026-01-01T00:00:03.000Z',
 });

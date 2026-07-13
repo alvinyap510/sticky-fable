@@ -1,64 +1,64 @@
-// Two-phase, dialog-aware `/model` injector (PLAN_FINAL A4, revised after the
-// cached-switch confirmation dialog was found empirically).
+// Two-phase, dialog-aware, ABORTABLE `/model` injector (PLAN_FINAL A4).
 //
 // Sequence:
 //   1. write `/model <target>`  (NO carriage return)
-//   2. wait until the exact echo appears in PTY output (proves empty buffer +
-//      command context, no slash-popup swallow)
+//   2. wait until the input line shows EXACTLY `/model <target>` (proves an
+//      empty box + command context, no draft prepended, no slash-popup swallow)
 //   3. send `\r` to submit
-//   4. a REAL switch on a cached conversation now shows a "Switch model?"
-//      dialog whose default is "Yes, switch to <target>": if it appears,
-//      send one confirming `\r`. A same-model/uncached switch already applied.
+//   4. a REAL cached switch shows a "Switch model?" dialog whose default is
+//      "Yes, switch to <target>": confirm it with ONE more `\r`, but ONLY once
+//      the dialog is completely rendered with "Yes" selected (never on the
+//      title alone). A same-model/uncached switch already applied on step 3.
 //
-// Any deviation (echo never appears, dialog with a non-default layout, timeout)
-// stops and reports failure; the driver then degrades to notify. We never send
-// a keystroke we can't justify from observed output, and never clear the line.
+// The transaction is abortable: `isAborted()` is checked before every write and
+// after every await. If the user types, a session switches, or a new fallback
+// fires, the owner flips the abort flag and no further keystroke is sent.
 
 export const InjectResult = Object.freeze({
   ECHO_TIMEOUT: 'ECHO_TIMEOUT', // phase-2 echo never seen; nothing submitted
-  SUBMITTED: 'SUBMITTED', // `\r` sent; confirmation is the transcript's job
-  CONFIRMED_DIALOG: 'CONFIRMED_DIALOG', // dialog appeared and was confirmed
+  ABORTED: 'ABORTED', // aborted before/after a write; may be mid-sequence
+  SUBMITTED: 'SUBMITTED', // `\r` sent; no dialog appeared
+  CONFIRMED_DIALOG: 'CONFIRMED_DIALOG', // dialog rendered + confirmed
 });
 
-/**
- * @param {object} deps
- * @param {(s:string)=>void} deps.write         PTY write
- * @param {() => boolean} deps.sawEcho          detector.sawEcho(target)
- * @param {() => boolean} deps.sawSwitchDialog  detector.sawSwitchDialog()
- * @param {() => number} deps.now               injected clock
- * @param {(ms:number)=>Promise<void>} deps.delay injected sleep
- * @param {string} target
- * @param {object} [opts]
- * @param {number} [opts.echoTimeoutMs]
- * @param {number} [opts.dialogWaitMs]
- * @param {number} [opts.pollMs]
- */
 export async function injectModel(
-  { write, sawEcho, sawSwitchDialog, now, delay },
+  { write, sawEcho, switchDialogReady, isAborted = () => false, now, delay },
   target,
-  { echoTimeoutMs = 4000, dialogWaitMs = 3000, pollMs = 50 } = {},
+  { echoTimeoutMs = 4000, dialogWaitMs = 3000, dialogStableMs = 150, pollMs = 50 } = {},
 ) {
+  if (isAborted()) return InjectResult.ABORTED;
+
   // Phase 1: type without submitting.
   write(`/model ${target}`);
 
-  // Phase 2: wait for the verbatim echo.
+  // Phase 2: wait for the EXACT echo on the input line.
   const echoDeadline = now() + echoTimeoutMs;
   while (!sawEcho()) {
+    if (isAborted()) return InjectResult.ABORTED;
     if (now() >= echoDeadline) return InjectResult.ECHO_TIMEOUT;
     await delay(pollMs);
   }
+  if (isAborted()) return InjectResult.ABORTED;
 
   // Phase 3: submit.
   write('\r');
 
-  // Phase 4: a real cached switch pops the confirmation dialog; confirm its
-  // default. If no dialog appears within the window, the switch already
-  // applied on the first Enter.
+  // Phase 4: confirm the switch dialog only once it is COMPLETE and STABLE
+  // (fully rendered, "Yes" selected) for dialogStableMs. Otherwise the switch
+  // already applied without a dialog.
   const dialogDeadline = now() + dialogWaitMs;
+  let stableSince = null;
   while (now() < dialogDeadline) {
-    if (sawSwitchDialog()) {
-      write('\r'); // default option is "Yes, switch to <target>"
-      return InjectResult.CONFIRMED_DIALOG;
+    if (isAborted()) return InjectResult.ABORTED;
+    if (switchDialogReady()) {
+      if (stableSince === null) stableSince = now();
+      if (now() - stableSince >= dialogStableMs) {
+        if (isAborted()) return InjectResult.ABORTED;
+        write('\r'); // default option is "Yes, switch to <target>"
+        return InjectResult.CONFIRMED_DIALOG;
+      }
+    } else {
+      stableSince = null;
     }
     await delay(pollMs);
   }

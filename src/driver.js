@@ -8,17 +8,18 @@ import {
 } from './transcript/events.js';
 
 // Restoration driver (PLAN_FINAL A1–A9). Pure logic with injected seams:
-// clock, delay, PTY write, prompt detector, notifier. No timers or I/O of its
-// own — the owner calls tick() on an injected schedule and forwards events.
+// clock, delay, PTY write, prompt detector, notifier. The owner calls tick()
+// on an injected schedule and forwards events.
 //
-// The full clean-prompt gate (A3) — all required before injecting:
-//   1. turn complete (Stop hook)         → gateTurnComplete
-//   2. input box idle/empty              → detector.isIdle()
-//   3. message queue drained             → queueBalance === 0
-//   4. no dialog open                    → !dialogOpen
-//   5. N-ms full quiescence              → now - lastActivity >= quiesceMs
-// Any user keystroke/activity while a restoration is pending cancels it.
-// After FAILED, the session is notify-only for its remainder (no inject loops).
+// Clean-prompt gate (A3) — ALL required before injecting:
+//   1. turn complete (Stop hook, tracked independently of state)
+//   2. input box idle AND empty            → detector.isIdle()
+//   3. no dialog                           → !dialogOpen && !detector.looksLikeDialog()
+//   4. message queue drained               → queueBalance === 0
+//   5. N-ms full quiescence                → now - lastActivity >= quiesceMs
+// Injection is an abortable transaction (review B2). Confirmation is correlated
+// to the injection: command event (this session, post-start) → stdout success
+// → first assistant model (review H8). FAILED latches until a session switch.
 
 export function createDriver({
   now,
@@ -26,139 +27,181 @@ export function createDriver({
   write,
   detector,
   notifier,
-  restoreTarget, // (originalModel) => target string (applies STICKY_FABLE_MODEL override)
+  restoreTarget,
+  onInjectionEnd = () => {},
   quiesceMs = 800,
   confirmTimeoutMs = 15000,
   injectOpts = {},
 }) {
   let state = States.WATCHING;
-  let pendingTarget = null; // model to restore (latest originalModel, coalesced)
+  let pendingTarget = null;
   let queueBalance = 0;
   let lastActivity = now();
   let dialogOpen = false;
-  let turnComplete = false;
+  let turnActive = false; // true between UserPromptSubmit and Stop
+  let turnEverCompleted = false; // a Stop has occurred at least once
   let failedForSession = false;
   let injecting = false;
+  let abort = null; // { aborted } for the in-flight injection
   let confirmDeadline = 0;
-  let commandAccepted = false;
+  let confirmPhase = null; // 'await-command' | 'await-stdout' | 'await-model'
+  let currentSession = null;
 
   function touch() { lastActivity = now(); }
 
-  function cancelPending(reason) {
-    if (state === States.WATCHING) return;
-    if (state !== States.MODEL_VERIFIED && state !== States.FAILED) {
-      notifier.note(`restoration cancelled (${reason})`);
-    }
-    resetToWatching();
+  function resetSessionState() {
+    // Everything session-scoped clears on a /clear or /resume (review H7).
+    state = States.WATCHING;
+    pendingTarget = null;
+    queueBalance = 0;
+    dialogOpen = false;
+    turnActive = false;
+    turnEverCompleted = false;
+    failedForSession = false;
+    confirmPhase = null;
+    abortInjection();
   }
 
   function resetToWatching() {
     state = States.WATCHING;
     pendingTarget = null;
-    turnComplete = false;
-    commandAccepted = false;
+    confirmPhase = null;
+    abortInjection();
+  }
+
+  function abortInjection() {
+    if (abort) abort.aborted = true;
     injecting = false;
+  }
+
+  function cancelPending(reason) {
+    if (state === States.WATCHING || state === States.MODEL_VERIFIED) return;
+    if (state !== States.FAILED) notifier.note?.(`restoration cancelled (${reason})`);
+    resetToWatching();
   }
 
   function fail(reason) {
+    const target = pendingTarget;
     failedForSession = true;
     state = States.FAILED;
-    injecting = false;
-    notifier.note(`auto-restore failed (${reason}); notify-only for the rest of this session`);
-    notifier.restoreFailed?.(pendingTarget, reason);
+    confirmPhase = null;
+    abortInjection();
+    notifier.restoreFailed?.(target, reason);
     pendingTarget = null;
   }
 
-  // --- inbound signals ---
+  // Re-evaluate whether a pending fallback can advance toward the gate: if the
+  // turn is already complete (fallback arrived after its Stop — review H6), go
+  // straight to TURN_COMPLETE; otherwise wait in FALLBACK_PENDING.
+  function evaluatePending() {
+    if (state !== States.FALLBACK_PENDING) return;
+    if (!turnActive && turnEverCompleted) state = States.TURN_COMPLETE;
+  }
 
   return {
-    // An eligible fallback was detected in the transcript.
+    onBind(sessionId) {
+      // Called when the tailer binds/rebinds a session.
+      if (currentSession && sessionId !== currentSession) resetSessionState();
+      currentSession = sessionId;
+    },
+
     onFallback(summary) {
       touch();
       const target = restoreTarget(summary.originalModel);
+      if (target === null) return; // unusable target: nothing to restore to
       if (failedForSession) {
-        // Notify-only remainder: surface it, never inject again.
-        notifier.note(`fallback detected; auto-restore disabled for this session`);
+        notifier.note?.('fallback detected; auto-restore disabled for this session');
         return;
       }
-      // Coalesce: latest originalModel wins; stay pending.
+      // A new fallback during an in-flight restore aborts it and coalesces to
+      // the latest target (review H7).
+      if (state === States.RESTORING || state === States.COMMAND_ACCEPTED) {
+        abortInjection();
+      }
       pendingTarget = target;
-      if (state === States.WATCHING) state = States.FALLBACK_PENDING;
-      turnComplete = false;
+      if (state === States.WATCHING || state === States.TURN_COMPLETE ||
+          state === States.RESTORING || state === States.COMMAND_ACCEPTED) {
+        state = States.FALLBACK_PENDING;
+      }
+      confirmPhase = null;
+      evaluatePending();
     },
 
-    // Stop hook: the turn finished.
+    onTurnStart() { touch(); turnActive = true; },
+
     onTurnComplete() {
       touch();
-      if (state === States.FALLBACK_PENDING) {
-        turnComplete = true;
-        state = States.TURN_COMPLETE;
-      }
+      turnActive = false;
+      turnEverCompleted = true;
+      if (state === States.FALLBACK_PENDING) state = States.TURN_COMPLETE;
     },
 
-    // Any human input (UserPromptSubmit hook, or classified stdin) cancels a
-    // pending restoration and never fights a user who is typing.
     onUserActivity() {
       touch();
+      // Human input cancels a pending restore and aborts any in-flight inject.
       if (state !== States.WATCHING && state !== States.MODEL_VERIFIED) {
         cancelPending('user activity');
       }
     },
 
-    // Notification hook: a dialog opened (permission, etc.). Not injectable.
-    setDialogOpen(open) {
+    setDialogOpen(open) { touch(); dialogOpen = !!open; },
+
+    onPreCompact() {
+      // Compaction churns the screen; block the gate and abort any in-flight
+      // injection. Quiescence over the compaction output holds the gate until
+      // it settles (review H7).
       touch();
-      dialogOpen = !!open;
+      if (state === States.RESTORING || state === States.COMMAND_ACCEPTED) {
+        cancelPending('compaction');
+      }
     },
 
-    // Session transition (/clear, /resume): the owner re-binds; we cancel.
-    onSessionSwitch() { cancelPending('session switch'); },
+    onSessionSwitch() { resetSessionState(); },
     onSuspend() { cancelPending('child suspended'); },
 
-    // PTY output delta: feeds the detector and counts as activity (quiescence).
     onOutput(chunk) {
       detector.feed(chunk);
       touch();
     },
 
-    // Every transcript event: queue balance, and (during/after injection) the
-    // two-tier confirmation footprint.
     onTranscriptEvent(evt) {
       touch();
       queueBalance = queueDelta(evt, queueBalance);
 
-      if (state === States.RESTORING || state === States.COMMAND_ACCEPTED) {
-        // First the `<command-name>/model` event ⇒ COMMAND_ACCEPTED.
-        if (!commandAccepted && isModelCommandEvent(evt, pendingTarget)) {
-          commandAccepted = true;
+      if (state !== States.RESTORING && state !== States.COMMAND_ACCEPTED) return;
+      // Correlate every confirmation event to this session + main thread.
+      if (evt?.isSidechain === true) return;
+      if (evt?.sessionId != null && currentSession != null && evt.sessionId !== currentSession) return;
+
+      if (confirmPhase === 'await-command') {
+        if (isModelCommandEvent(evt, pendingTarget)) {
           state = States.COMMAND_ACCEPTED;
-          return;
+          confirmPhase = 'await-stdout';
         }
-        if (commandAccepted) {
-          // Then its stdout/stderr sibling: stderr ⇒ rejected.
-          const outcome = modelCommandOutcome(evt);
-          if (outcome === 'error') return fail('command rejected');
-          if (outcome === 'ok') return; // accepted; await the model field
-          // Finally the next assistant event's model ⇒ MODEL_VERIFIED / FAILED.
-          const m = assistantModel(evt);
-          if (m !== null) {
-            if (m === pendingTarget) {
-              state = States.MODEL_VERIFIED;
-              notifier.restoreVerified?.(pendingTarget);
-              resetToWatching();
-            } else {
-              fail(`model is ${m}, expected ${pendingTarget}`);
-            }
-          }
+        return;
+      }
+      if (confirmPhase === 'await-stdout') {
+        const outcome = modelCommandOutcome(evt);
+        if (outcome === 'error') return fail('command rejected');
+        if (outcome === 'ok') { confirmPhase = 'await-model'; }
+        return;
+      }
+      if (confirmPhase === 'await-model') {
+        const m = assistantModel(evt);
+        if (m === null) return;
+        if (m === pendingTarget) {
+          state = States.MODEL_VERIFIED;
+          notifier.restoreVerified?.(pendingTarget);
+          resetToWatching();
+        } else {
+          fail(`model is ${m}, expected ${pendingTarget}`);
         }
       }
     },
 
-    // Called on the injected schedule. Advances the gate and drives injection.
     async tick() {
       if (injecting) return;
 
-      // Confirmation timeout.
       if ((state === States.RESTORING || state === States.COMMAND_ACCEPTED) &&
           now() >= confirmDeadline) {
         return fail('confirmation timed out');
@@ -166,41 +209,49 @@ export function createDriver({
 
       if (state !== States.TURN_COMPLETE) return;
 
-      // Five-condition clean-prompt gate.
       const idle = detector.isIdle();
+      const noDialog = !dialogOpen && !detector.looksLikeDialog();
       const quiescent = now() - lastActivity >= quiesceMs;
-      if (!(turnComplete && idle && queueBalance === 0 && !dialogOpen && quiescent)) return;
+      if (!(idle && noDialog && queueBalance === 0 && quiescent)) return;
 
-      // Gate passed → inject.
       state = States.RESTORING;
       injecting = true;
+      confirmPhase = 'await-command';
       const target = pendingTarget;
+      const tok = { aborted: false };
+      abort = tok;
       try {
         const result = await injectModel(
           {
             write,
             sawEcho: () => detector.sawEcho(target),
-            sawSwitchDialog: () => detector.sawSwitchDialog(),
+            switchDialogReady: () => detector.switchDialogReady(target),
+            isAborted: () => tok.aborted,
             now,
             delay,
           },
           target,
           injectOpts,
         );
-        if (result === InjectResult.ECHO_TIMEOUT) {
+        if (tok.aborted) {
+          // Someone cancelled; state was already moved by the canceller.
+        } else if (result === InjectResult.ECHO_TIMEOUT) {
           fail('prompt echo not observed');
         } else {
           confirmDeadline = now() + confirmTimeoutMs;
-          // stay in RESTORING; transcript confirmation drives the rest
         }
       } catch (err) {
-        fail(`injection error: ${err?.message ?? err}`);
+        if (!tok.aborted) fail(`injection error: ${err?.message ?? err}`);
       } finally {
         injecting = false;
+        if (abort === tok) abort = null;
+        onInjectionEnd();
       }
     },
 
-    // introspection for tests
+    // introspection
+    injectionActive() { return injecting; },
+    abortInjection: () => abortInjection(),
     get state() { return state; },
     get failedForSession() { return failedForSession; },
     get pendingTarget() { return pendingTarget; },
