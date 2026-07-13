@@ -134,3 +134,44 @@ test('tailer: starts at EOF, buffers partial lines, recovers from truncation', a
   tailer.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('tailer: waits for a not-yet-created file, then binds at its EOF', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tailer-test-'));
+  const file = path.join(dir, 'later.jsonl');
+
+  const lines = [];
+  const tailer = createTailer(file, { onLine: (l) => lines.push(l), pollMs: 25 });
+  assert.equal(tailer.bound, false);
+
+  await new Promise((r) => setTimeout(r, 80));
+  // File appears with pre-existing content: must bind at EOF, no replay.
+  fs.writeFileSync(file, 'PRE-EXISTING\n');
+  await waitFor(() => tailer.bound);
+  fs.appendFileSync(file, 'live-line\n');
+  await waitFor(() => lines.length === 1);
+  assert.deepEqual(lines, ['live-line']);
+
+  tailer.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('tailer: refuses symlinked transcripts at every open', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tailer-test-'));
+  const target = path.join(dir, 'target.jsonl');
+  const link = path.join(dir, 'link.jsonl');
+  fs.writeFileSync(target, 'x\n');
+  fs.symlinkSync(target, link);
+
+  const errors = [];
+  const tailer = createTailer(link, {
+    onLine: () => { throw new Error('must never read through a symlink'); },
+    onError: (e) => errors.push(e),
+    pollMs: 25,
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(tailer.bound, false);
+  assert.ok(errors.length > 0);
+
+  tailer.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});

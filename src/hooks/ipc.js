@@ -28,6 +28,7 @@ export function createHookIpc({ onSessionStart, onSessionEnd, onWarn = () => {} 
   const connections = new Set();
   let closed = false;
   let warnedBadToken = false;
+  let warnedMalformed = false;
 
   const server = net.createServer((conn) => {
     if (closed || connections.size >= MAX_CONNECTIONS) {
@@ -53,7 +54,12 @@ export function createHookIpc({ onSessionStart, onSessionEnd, onWarn = () => {} 
     try {
       msg = JSON.parse(raw);
     } catch {
-      return onWarn('hook IPC: discarded unparseable message');
+      // Unauthenticated input must not generate unbounded diagnostics.
+      if (!warnedMalformed) {
+        warnedMalformed = true;
+        onWarn('hook IPC: discarded unparseable message');
+      }
+      return;
     }
     const claimed = Buffer.from(String(msg?.token ?? ''));
     if (claimed.length !== tokenBuf.length || !crypto.timingSafeEqual(claimed, tokenBuf)) {
@@ -75,20 +81,13 @@ export function createHookIpc({ onSessionStart, onSessionEnd, onWarn = () => {} 
         return onWarn('hook IPC: rejected malformed SessionStart payload');
       }
       // Correlate path to session identity (filename == sessionId, 67/67
-      // empirically) and require a regular, user-owned, non-symlink file so
-      // a forged payload cannot point the tailer at an arbitrary target.
+      // empirically). Existence is NOT required here: at session start the
+      // transcript may not have been written yet, and the tailer waits for
+      // it. File-safety validation (regular, user-owned, non-symlink)
+      // happens at every open, on the opened descriptor, so there is no
+      // check-to-use gap.
       if (path.basename(p.transcript_path) !== `${p.session_id}.jsonl`) {
         return onWarn('hook IPC: transcript_path/session_id mismatch, ignoring');
-      }
-      let st;
-      try {
-        st = fs.lstatSync(p.transcript_path);
-      } catch {
-        return onWarn('hook IPC: transcript_path not accessible, ignoring');
-      }
-      const uid = process.getuid?.();
-      if (!st.isFile() || (uid !== undefined && st.uid !== uid)) {
-        return onWarn('hook IPC: transcript_path is not a regular user-owned file, ignoring');
       }
       onSessionStart({
         sessionId: p.session_id,
@@ -111,13 +110,17 @@ export function createHookIpc({ onSessionStart, onSessionEnd, onWarn = () => {} 
     sockPath,
     tokenFile,
     listening,
+    // Best-effort and non-throwing: cleanup must never mask the original
+    // error or suppress the exit summary (review round 2, M4).
     close() {
       if (closed) return;
       closed = true;
-      for (const conn of connections) conn.destroy();
+      for (const conn of connections) {
+        try { conn.destroy(); } catch { /* ignore */ }
+      }
       connections.clear();
-      server.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      try { server.close(); } catch { /* ignore */ }
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
     },
   };
 }

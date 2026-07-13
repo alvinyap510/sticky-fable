@@ -21,9 +21,14 @@ try {
   process.exit(0);
 }
 
+const MAX_INPUT = 64 * 1024; // matches the wrapper's IPC message cap
+
 let input = '';
 process.stdin.setEncoding('utf8');
-process.stdin.on('data', (d) => { input += d; });
+process.stdin.on('data', (d) => {
+  input += d;
+  if (input.length > MAX_INPUT) process.exit(0);
+});
 process.stdin.on('end', () => {
   let payload;
   try {

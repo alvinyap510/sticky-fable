@@ -15,6 +15,8 @@ export function sanitize(value, max = 200) {
   return String(value).replace(/[^\x20-\x7E]/g, '?').slice(0, max);
 }
 
+const MAX_NOTES = 20;
+
 export function createNotifier({ out = process.stderr } = {}) {
   const seen = [];
   const notes = [];
@@ -29,12 +31,15 @@ export function createNotifier({ out = process.stderr } = {}) {
       out.write(`sticky-fable: ${sanitize(message)}\n`);
     },
     note(message) {
-      notes.push(sanitize(message));
+      const clean = sanitize(message);
+      // Dedupe + cap: repeated runtime diagnostics must not grow unbounded.
+      if (notes.length >= MAX_NOTES || notes.includes(clean)) return;
+      notes.push(clean);
     },
     exitSummary() {
       const lines = [];
       if (seen.length > 0) {
-        lines.push(`sticky-fable: ${seen.length} model fallback(s) detected this session:`);
+        lines.push(`sticky-fable: ${seen.length} model fallback(s) detected during this wrapper run:`);
         for (const s of seen) {
           lines.push(`  ${sanitize(s.timestamp ?? '?', 32)}  ${sanitize(s.originalModel, 70)} -> ${sanitize(s.fallbackModel, 70)}`);
         }

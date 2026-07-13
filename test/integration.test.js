@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Writable } from 'node:stream';
@@ -33,3 +34,17 @@ test('sensed run: binds via hook, detects live fallback, skips pre-existing, lea
   // Privacy: refusal content must never surface (PLAN_FINAL A10).
   assert.ok(!captured.includes('SENTINEL-PRIVATE-CONTENT'));
 });
+
+test('sensed run: spawn failure rejects and leaves no IPC directory behind', async () => {
+  const before = countIpcDirs();
+  const notifier = createNotifier({ out: new Writable({ write(_c, _e, cb) { cb(); } }) });
+  await assert.rejects(
+    () => runSensed('/nonexistent/claude-binary', [], { env: process.env, notifier }),
+    /ENOENT/,
+  );
+  assert.equal(countIpcDirs(), before, 'sticky-fable tmp dirs must be cleaned up');
+});
+
+function countIpcDirs() {
+  return fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith('sticky-fable-')).length;
+}

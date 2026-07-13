@@ -67,11 +67,13 @@ export async function runSensed(claudePath, argv, { env = process.env, notifier 
   }
 
   let cleaned = false;
+  // Idempotent AND non-throwing: each step is isolated so one failure can
+  // neither mask the original error nor suppress the others.
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    tailer?.close();
-    ipc.close();
+    try { tailer?.close(); } catch { /* ignore */ }
+    try { ipc.close(); } catch { /* ignore */ }
   };
 
   try {
@@ -84,7 +86,7 @@ export async function runSensed(claudePath, argv, { env = process.env, notifier 
       {
         onExit() {
           cleanup();
-          notifier.exitSummary();
+          try { notifier.exitSummary(); } catch { /* ignore */ }
         },
       },
     );

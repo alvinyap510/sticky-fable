@@ -55,16 +55,27 @@ export function createTailer(filePath, {
     skippingOversized = false;
   }
 
+  // Safety is validated on the OPENED DESCRIPTOR at every (re)open — no
+  // check-to-use gap: O_NOFOLLOW refuses symlinks at open time, and fstat
+  // of the descriptor (not the path) must show a regular file owned by the
+  // current user (review round 2, H3).
   function tryOpen(reason) {
     unbind();
     let st;
     try {
-      fd = fs.openSync(filePath, 'r');
+      const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+      fd = fs.openSync(filePath, flags);
       st = fs.fstatSync(fd);
     } catch (err) {
       unbind();
       onError(err);
-      return false; // stay unbound; poll timer retries
+      return false; // stay unbound; poll timer retries (incl. not-yet-created files)
+    }
+    const uid = process.getuid?.();
+    if (!st.isFile() || (uid !== undefined && st.uid !== uid)) {
+      unbind();
+      onError(new Error('transcript is not a regular user-owned file'));
+      return false;
     }
     ino = st.ino;
     offset = st.size; // EOF baseline: no replay, ever
