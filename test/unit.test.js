@@ -1,0 +1,116 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+import { classify } from '../src/classify.js';
+import { loadConfig, MODEL_PATTERN } from '../src/config.js';
+import { isEligibleFallback, summarizeFallback } from '../src/transcript/events.js';
+import { createTailer } from '../src/transcript/tailer.js';
+import { parseVersion, sensorsSupported } from '../src/version.js';
+
+const tty = { platform: 'darwin', stdinIsTTY: true, stdoutIsTTY: true };
+
+test('classify: interactive TTY is sensed', () => {
+  assert.equal(classify([], tty).mode, 'sensed');
+  assert.equal(classify(['--resume'], tty).mode, 'sensed');
+  assert.equal(classify(['fix the bug'], tty).mode, 'sensed');
+});
+
+test('classify: plain for subcommands, -p, help, non-tty, win32, conflicts', () => {
+  assert.equal(classify(['update'], tty).mode, 'plain');
+  assert.equal(classify(['mcp', 'list'], tty).mode, 'plain');
+  assert.equal(classify(['-p', 'hi'], tty).mode, 'plain');
+  assert.equal(classify(['--help'], tty).mode, 'plain');
+  assert.equal(classify([], { ...tty, stdinIsTTY: false }).mode, 'plain');
+  assert.equal(classify([], { ...tty, platform: 'win32' }).mode, 'plain');
+  assert.equal(classify(['--settings', 'x.json'], tty).mode, 'plain');
+  assert.equal(classify(['--bare'], tty).mode, 'plain');
+});
+
+test('config: auto degrades to notify in Stage 1; invalid model ignored', () => {
+  const c = loadConfig({ STICKY_FABLE_MODE: 'auto', STICKY_FABLE_MODEL: 'bad model!' });
+  assert.equal(c.mode, 'notify');
+  assert.equal(c.modelOverride, null);
+  assert.equal(c.warnings.length, 2);
+  assert.ok(MODEL_PATTERN.test('claude-fable-5[1m]'));
+  assert.ok(!MODEL_PATTERN.test('claude-fable-5\r/model'));
+});
+
+function goodEvent() {
+  return {
+    type: 'system',
+    subtype: 'model_refusal_fallback',
+    uuid: crypto.randomUUID(),
+    isSidechain: false,
+    trigger: 'refusal',
+    direction: 'retry',
+    originalModel: 'claude-fable-5[1m]',
+    fallbackModel: 'claude-opus-4-8',
+    timestamp: 't',
+    apiRefusalExplanation: 'secret',
+  };
+}
+
+test('events: eligibility predicate enforces every clause', () => {
+  assert.ok(isEligibleFallback(goodEvent()));
+  assert.ok(!isEligibleFallback({ ...goodEvent(), isSidechain: true }));
+  assert.ok(!isEligibleFallback({ ...goodEvent(), trigger: 'other' }));
+  assert.ok(!isEligibleFallback({ ...goodEvent(), direction: 'final' }));
+  assert.ok(!isEligibleFallback({ ...goodEvent(), uuid: 'nope' }));
+  assert.ok(!isEligibleFallback({ ...goodEvent(), originalModel: 'x y' }));
+  assert.ok(!isEligibleFallback({ ...goodEvent(), subtype: 'other' }));
+});
+
+test('events: summary never carries content fields', () => {
+  const s = summarizeFallback(goodEvent());
+  assert.deepEqual(Object.keys(s).sort(), ['fallbackModel', 'originalModel', 'timestamp', 'uuid']);
+});
+
+test('version: parse + capability gate', () => {
+  assert.equal(parseVersion('2.1.204 (Claude Code)').raw, '2.1.204');
+  assert.ok(sensorsSupported(parseVersion('2.1.0')));
+  assert.ok(!sensorsSupported(parseVersion('3.0.0')));
+  assert.ok(!sensorsSupported(null));
+});
+
+async function waitFor(cond, ms = 2000) {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > ms) throw new Error('timeout');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+test('tailer: starts at EOF, buffers partial lines, recovers from truncation', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tailer-test-'));
+  const file = path.join(dir, 'x.jsonl');
+  fs.writeFileSync(file, 'OLD-LINE-MUST-NOT-REPLAY\n');
+
+  const lines = [];
+  const recoveries = [];
+  const tailer = createTailer(file, {
+    onLine: (l) => lines.push(l),
+    onRecovery: (r) => recoveries.push(r),
+    pollMs: 25,
+  });
+
+  fs.appendFileSync(file, '{"a":');
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(lines.length, 0, 'partial line must stay buffered');
+
+  fs.appendFileSync(file, '1}\n');
+  await waitFor(() => lines.length === 1);
+  assert.deepEqual(lines, ['{"a":1}']);
+
+  fs.truncateSync(file, 0);
+  await waitFor(() => recoveries.length === 1);
+  fs.appendFileSync(file, 'after-truncate\n');
+  await waitFor(() => lines.length === 2);
+  assert.equal(lines[1], 'after-truncate');
+
+  tailer.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});

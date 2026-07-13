@@ -1,0 +1,33 @@
+{
+  "name": "sticky-fable",
+  "version": "0.1.0",
+  "description": "Unofficial wrapper for the Claude Code CLI: detects safety-classifier model fallbacks in long-running sessions and notifies you. Not affiliated with Anthropic.",
+  "type": "module",
+  "bin": {
+    "sticky-fable": "bin/sticky-fable.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test 'test/*.test.js'"
+  },
+  "keywords": [
+    "claude",
+    "claude-code",
+    "cli",
+    "wrapper",
+    "model-fallback",
+    "notify"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  }
+}
