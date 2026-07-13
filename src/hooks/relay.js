@@ -1,16 +1,25 @@
 #!/usr/bin/env node
 // Hook relay: executed BY claude as a SessionStart/SessionEnd hook command.
-// Reads the hook payload from stdin and forwards it, with the shared secret,
-// over the wrapper's private unix socket. Must never block or fail claude:
-// exit 0 on every path, hard 2s lifetime cap.
+// Reads the hook payload from stdin and forwards it over the wrapper's
+// private unix socket. The socket path and token-file path arrive as argv
+// (never via claude's environment — the token is readable only from the
+// wrapper's 0700 directory). Must never block or fail claude: exit 0 on
+// every path, hard 2s lifetime cap.
+import fs from 'node:fs';
 import net from 'node:net';
 
-const sock = process.env.STICKY_FABLE_SOCK;
-const token = process.env.STICKY_FABLE_TOKEN;
+const [sock, tokenFile] = process.argv.slice(2);
 
 setTimeout(() => process.exit(0), 2000).unref();
 
-if (!sock || !token) process.exit(0);
+if (!sock || !tokenFile) process.exit(0);
+
+let token;
+try {
+  token = fs.readFileSync(tokenFile, 'utf8');
+} catch {
+  process.exit(0);
+}
 
 let input = '';
 process.stdin.setEncoding('utf8');

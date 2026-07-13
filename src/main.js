@@ -23,7 +23,7 @@ export async function main(argv, env = process.env) {
   if (mode === 'plain') {
     // Warn only when the user plausibly expected watching (interactive-ish
     // shapes); stay silent for subcommands, --help, pipes.
-    if (reason.includes('conflicts') || reason.startsWith('win32')) {
+    if (reason.includes('unwatched') || reason.startsWith('win32')) {
       notifier.warn(reason);
     }
     return spawnMirrored(claudePath, argv, { ...env, [ACTIVE_ENV]: '1' });
@@ -33,7 +33,7 @@ export async function main(argv, env = process.env) {
   // for sensors the rule is "never guess an unverified schema" — run
   // unwatched with one warning (PLAN_FINAL A10).
   const version = await resolveVersion(claudePath);
-  if (!sensorsSupported(version)) {
+  if (!sensorsSupported(version, env)) {
     notifier.warn(
       `claude version ${version?.raw ?? 'unknown'} is untested with this release; running unwatched`,
     );

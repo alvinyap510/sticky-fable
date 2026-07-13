@@ -3,17 +3,12 @@ import { execFile } from 'node:child_process';
 // Version resolution + capability gate (PLAN_FINAL §2, round-3 condition 3).
 // Resolved on every launch: claude updates independently of sticky-fable.
 //
-// Stage 1 has a single capability set, validated against claude 2.1.204.
-// The registry shape exists so Stage 2 adapters (fallback schema, Stop hook,
-// confirmation footprint, prompt detector) can be versioned independently.
-export const CAPABILITIES = [
-  {
-    // Tested band: 2.1.x. Anything else runs unwatched (detector off) —
-    // never guess an unverified schema (PLAN_FINAL A10).
-    supports: (v) => v.major === 2 && v.minor === 1,
-    sensors: true,
-  },
-];
+// Policy: never guess an unverified schema (PLAN_FINAL A10, review finding
+// H8). Sensors run only on versions whose hook + transcript behavior has
+// been validated against fixtures. Everything else runs unwatched — unless
+// the user explicitly opts in with STICKY_FABLE_ALLOW_UNTESTED=1
+// (environment-only config, consistent with A7).
+export const TESTED_VERSIONS = new Set(['2.1.204']);
 
 export function parseVersion(text) {
   const m = /(\d+)\.(\d+)\.(\d+)/.exec(text ?? '');
@@ -29,7 +24,8 @@ export function resolveVersion(claudePath, { timeoutMs = 10_000 } = {}) {
   });
 }
 
-export function sensorsSupported(version) {
+export function sensorsSupported(version, env = process.env) {
   if (!version) return false;
-  return CAPABILITIES.some((c) => c.supports(version) && c.sensors);
+  if (TESTED_VERSIONS.has(version.raw)) return true;
+  return env.STICKY_FABLE_ALLOW_UNTESTED === '1';
 }

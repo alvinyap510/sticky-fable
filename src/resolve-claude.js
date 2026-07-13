@@ -9,7 +9,10 @@ const SELF_BIN = fs.realpathSync(
 // Find the real `claude` executable on PATH, skipping ourselves so an alias
 // or PATH shadowing named `claude` can never recurse into the wrapper.
 export function resolveClaude(env = process.env) {
-  const exts = process.platform === 'win32' ? ['.cmd', '.exe', ''] : [''];
+  // .exe first on Windows: spawning .cmd shims without a shell is rejected
+  // by Node (CVE-2024-27980 hardening); win32 is passthrough-only in v0 and
+  // a .cmd-only installation is reported as unsupported at spawn time.
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : [''];
   for (const dir of (env.PATH ?? '').split(path.delimiter)) {
     if (!dir) continue;
     for (const ext of exts) {

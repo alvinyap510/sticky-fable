@@ -1,13 +1,21 @@
 import fs from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
+
+// Longest line we will buffer. A transcript line beyond this is discarded
+// through its next newline (one deferred warning) instead of growing memory
+// without bound.
+const MAX_LINE_BYTES = 1 << 20;
 
 // Incremental JSONL tailer (PLAN_FINAL hard constraint "robust tailing").
 //
 // - Starts at EOF: pre-existing events are never replayed (A2).
 // - fs.watch AND polling: watchers coalesce or drop events.
-// - Partial lines: bytes after the last newline stay buffered until the
-//   writer completes the line.
+// - Partial lines: bytes after the last newline stay buffered; multibyte
+//   UTF-8 split across read boundaries is handled by StringDecoder.
 // - Recovery: size < offset or inode change means truncation/replacement —
-//   reopen and seek EOF (never replay), surfacing the event to the caller.
+//   reopen (re-attaching the watcher) and seek EOF, never replay. Open or
+//   read failures put the tailer in an unbound state that keeps retrying on
+//   the poll timer; it never crashes the wrapper and never permanently dies.
 export function createTailer(filePath, {
   onLine,
   onRecovery = () => {},
@@ -19,84 +27,119 @@ export function createTailer(filePath, {
   let fd = null;
   let ino = null;
   let offset = 0;
+  let decoder = null;
   let remainder = '';
+  let skippingOversized = false;
   let watcher = null;
   let timer = null;
-  let reading = false;
+  let draining = false;
   let closed = false;
 
-  function open(seekEnd) {
-    fd = fs.openSync(filePath, 'r');
-    const st = fs.fstatSync(fd);
-    ino = st.ino;
-    offset = seekEnd ? st.size : 0;
-    remainder = '';
+  function attachWatcher() {
+    watcher?.close();
+    watcher = null;
+    try {
+      watcher = fs.watch(filePath, { persistent: false }, drain);
+      watcher.on('error', () => { /* polling covers watcher loss */ });
+    } catch { /* polling covers platforms/moments where watch fails */ }
   }
 
-  function reopen(reason) {
-    try { fs.closeSync(fd); } catch { /* ignore */ }
+  function unbind() {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+    fd = null;
+    ino = null;
+    decoder = null;
+    remainder = '';
+    skippingOversized = false;
+  }
+
+  function tryOpen(reason) {
+    unbind();
+    let st;
     try {
-      open(true);
-      onRecovery(reason);
+      fd = fs.openSync(filePath, 'r');
+      st = fs.fstatSync(fd);
     } catch (err) {
+      unbind();
       onError(err);
+      return false; // stay unbound; poll timer retries
+    }
+    ino = st.ino;
+    offset = st.size; // EOF baseline: no replay, ever
+    decoder = new StringDecoder('utf8');
+    attachWatcher();
+    if (reason) onRecovery(reason);
+    return true;
+  }
+
+  function emitLines(chunk) {
+    remainder += chunk;
+    let nl;
+    while ((nl = remainder.indexOf('\n')) !== -1) {
+      const line = remainder.slice(0, nl);
+      remainder = remainder.slice(nl + 1);
+      if (skippingOversized) {
+        skippingOversized = false; // discarded through the newline
+        continue;
+      }
+      if (line.trim() !== '') onLine(line);
+    }
+    if (remainder.length > MAX_LINE_BYTES) {
+      remainder = '';
+      if (!skippingOversized) {
+        skippingOversized = true;
+        onError(new Error('oversized transcript line discarded'));
+      }
     }
   }
 
   function drain() {
-    if (reading || closed) return;
-    reading = true;
+    if (draining || closed) return;
+    draining = true;
     try {
+      if (fd === null) {
+        tryOpen(null);
+        return;
+      }
       let st;
       try {
         st = fs.statSync(filePath);
-      } catch (err) {
-        // File missing: transient during replacement; keep polling.
-        onError(err);
-        return;
+      } catch {
+        return; // transient (replacement in progress); keep current binding
       }
-      if (st.ino !== ino) return reopen('replaced');
-      if (st.size < offset) return reopen('truncated');
+      if (st.ino !== ino) return void tryOpen('replaced');
+      if (st.size < offset) return void tryOpen('truncated');
       while (st.size > offset) {
         const len = Math.min(st.size - offset, 1 << 16);
         const buf = Buffer.alloc(len);
         const read = fs.readSync(fd, buf, 0, len, offset);
         if (read <= 0) break;
         offset += read;
-        remainder += buf.toString('utf8', 0, read);
-        let nl;
-        while ((nl = remainder.indexOf('\n')) !== -1) {
-          const line = remainder.slice(0, nl);
-          remainder = remainder.slice(nl + 1);
-          if (line.trim() !== '') onLine(line);
-        }
+        emitLines(decoder.write(buf.subarray(0, read)));
       }
+    } catch (err) {
+      onError(err);
+      unbind(); // e.g. EBADF; rebind at EOF on the next tick
     } finally {
-      reading = false;
+      draining = false;
     }
   }
 
-  try {
-    open(true);
-  } catch (err) {
-    onError(err);
-    return { close() {}, failed: true };
-  }
-
-  try {
-    watcher = fs.watch(filePath, { persistent: false }, drain);
-    watcher.on('error', () => { /* polling covers watcher loss */ });
-  } catch { /* polling covers platforms where watch fails */ }
+  tryOpen(null);
   timer = setIntervalFn(drain, pollMs);
   timer.unref?.();
 
   return {
-    failed: false,
+    get bound() {
+      return fd !== null;
+    },
     close() {
       closed = true;
       watcher?.close();
       if (timer) clearIntervalFn(timer);
-      try { fs.closeSync(fd); } catch { /* ignore */ }
+      unbind();
     },
   };
 }

@@ -9,15 +9,27 @@
 // backend must not change any call site.
 
 /**
+ * @typedef {Object} PtySpawnOptions
+ * @property {string} file           executable path (argument array spawn, never a shell)
+ * @property {string[]} args
+ * @property {string} [cwd]
+ * @property {Record<string, string>} [env]
+ * @property {number} [cols]
+ * @property {number} [rows]
+ *
  * @typedef {Object} PtyTransport
- * @property {(data: string) => void} write   raw bytes to the child's input
- * @property {(cb: (chunk: Buffer) => void) => void} onOutput
+ * @property {(data: string | Uint8Array) => boolean} write
+ *   returns false when the backend applies backpressure; caller must await drain
+ * @property {(cb: (chunk: Buffer) => void) => () => void} onOutput
+ *   returns an unsubscribe function
  * @property {(cols: number, rows: number) => void} resize
- * @property {() => void} kill
+ * @property {(signal?: string) => void} kill
  * @property {Promise<{code: number|null, signal: string|null}>} exited
+ *   settles exactly once, on exit or spawn error
  */
 
-export function createPtyTransport() {
+/** @param {PtySpawnOptions} _options @returns {PtyTransport} */
+export function createPtyTransport(_options) {
   throw new Error(
     'sticky-fable: no PTY backend is bundled in this release (auto-restore is Stage 2). ' +
     'Interactive sessions run with inherited stdio.',

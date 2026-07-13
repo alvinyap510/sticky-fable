@@ -70,6 +70,7 @@ If the unscoped name is unavailable at publish time, this ships scoped — the i
 | --- | --- |
 | `STICKY_FABLE_MODE` | `notify` (default: detect → alert, never inject) or `auto` (detect → guarded restore). `auto` becomes the default only after the supported-matrix integration tests pass. |
 | `STICKY_FABLE_MODEL` | Explicit restore-target override. Default: the fallback event's own `originalModel`. Validated against a strict allowlist pattern (permits forms like `claude-fable-5[1m]`; rejects control characters/whitespace; length-capped). |
+| `STICKY_FABLE_ALLOW_UNTESTED` | Set to `1` to run the detector on a `claude` version outside the tested allowlist. Default: untested versions run unwatched (detection off) — the tool never guesses an unverified transcript schema. |
 
 ```sh
 STICKY_FABLE_MODE=auto sticky-fable --resume

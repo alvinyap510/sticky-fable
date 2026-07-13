@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 
 import { classify } from '../src/classify.js';
+import { shellQuote } from '../src/hooks/inject.js';
 import { loadConfig, MODEL_PATTERN } from '../src/config.js';
 import { isEligibleFallback, summarizeFallback } from '../src/transcript/events.js';
 import { createTailer } from '../src/transcript/tailer.js';
@@ -27,7 +29,15 @@ test('classify: plain for subcommands, -p, help, non-tty, win32, conflicts', () 
   assert.equal(classify([], { ...tty, stdinIsTTY: false }).mode, 'plain');
   assert.equal(classify([], { ...tty, platform: 'win32' }).mode, 'plain');
   assert.equal(classify(['--settings', 'x.json'], tty).mode, 'plain');
+  assert.equal(classify(['--settings=x.json'], tty).mode, 'plain');
   assert.equal(classify(['--bare'], tty).mode, 'plain');
+  assert.equal(classify(['--', 'prompt'], tty).mode, 'plain');
+});
+
+test('shellQuote: survives hostile paths through a real POSIX shell', () => {
+  const nasty = `/tmp/a b'c$(touch pwned)\`date\`$HOME\\x`;
+  const out = spawnSync('/bin/sh', ['-c', `printf %s ${shellQuote(nasty)}`], { encoding: 'utf8' });
+  assert.equal(out.stdout, nasty);
 });
 
 test('config: auto degrades to notify in Stage 1; invalid model ignored', () => {
@@ -69,11 +79,13 @@ test('events: summary never carries content fields', () => {
   assert.deepEqual(Object.keys(s).sort(), ['fallbackModel', 'originalModel', 'timestamp', 'uuid']);
 });
 
-test('version: parse + capability gate', () => {
+test('version: parse + exact-allowlist capability gate with env escape hatch', () => {
   assert.equal(parseVersion('2.1.204 (Claude Code)').raw, '2.1.204');
-  assert.ok(sensorsSupported(parseVersion('2.1.0')));
-  assert.ok(!sensorsSupported(parseVersion('3.0.0')));
-  assert.ok(!sensorsSupported(null));
+  assert.ok(sensorsSupported(parseVersion('2.1.204'), {}));
+  assert.ok(!sensorsSupported(parseVersion('2.1.0'), {}));
+  assert.ok(!sensorsSupported(parseVersion('3.0.0'), {}));
+  assert.ok(!sensorsSupported(null, { STICKY_FABLE_ALLOW_UNTESTED: '1' }));
+  assert.ok(sensorsSupported(parseVersion('2.2.0'), { STICKY_FABLE_ALLOW_UNTESTED: '1' }));
 });
 
 async function waitFor(cond, ms = 2000) {
@@ -110,6 +122,14 @@ test('tailer: starts at EOF, buffers partial lines, recovers from truncation', a
   fs.appendFileSync(file, 'after-truncate\n');
   await waitFor(() => lines.length === 2);
   assert.equal(lines[1], 'after-truncate');
+
+  // Multibyte UTF-8 split across read boundaries must not corrupt.
+  const utf8 = Buffer.from('{"x":"é"}\n');
+  fs.appendFileSync(file, utf8.subarray(0, 7)); // cuts é in half
+  await new Promise((r) => setTimeout(r, 80));
+  fs.appendFileSync(file, utf8.subarray(7));
+  await waitFor(() => lines.length === 3);
+  assert.equal(lines[2], '{"x":"é"}');
 
   tailer.close();
   fs.rmSync(dir, { recursive: true, force: true });

@@ -29,6 +29,10 @@ const SENSOR_CONFLICTS = new Set(['--settings', '--bare', '--safe-mode']);
 
 const PASSTHROUGH_FLAGS = new Set(['-p', '--print', '-h', '--help', '-v', '--version']);
 
+// Equals-form flags that must also trigger their word-form behavior
+// (review finding H7: `--settings=x.json` bypassed collision detection).
+const SENSOR_CONFLICT_PREFIXES = ['--settings='];
+
 /**
  * @returns {{ mode: 'sensed'|'plain', reason: string }}
  *   'sensed' = interactive session with hook sensors + transcript detector.
@@ -46,12 +50,16 @@ export function classify(argv, {
     return { mode: 'plain', reason: 'non-interactive stdio' };
   }
   for (const arg of argv) {
-    if (arg === '--') break;
+    // Appending instrumentation after a user's `--` would land it in
+    // positional/prompt space (review finding H7): run plain for Stage 1.
+    if (arg === '--') {
+      return { mode: 'plain', reason: '`--` delimiter present; running unwatched' };
+    }
     if (PASSTHROUGH_FLAGS.has(arg)) {
       return { mode: 'plain', reason: `flag ${arg}` };
     }
-    if (SENSOR_CONFLICTS.has(arg)) {
-      return { mode: 'plain', reason: `${arg} conflicts with sensor hooks; running unwatched` };
+    if (SENSOR_CONFLICTS.has(arg) || SENSOR_CONFLICT_PREFIXES.some((p) => arg.startsWith(p))) {
+      return { mode: 'plain', reason: `${arg.split('=')[0]} conflicts with sensor hooks; running unwatched` };
     }
   }
   // Subcommands are recognized only in first position. A first token like

@@ -8,18 +8,30 @@ import { spawnMirrored, ACTIVE_ENV } from './spawn-utils.js';
 // stdio; sensors are an injected SessionStart/SessionEnd hook (exact
 // binding via hook-delivered transcript_path — PLAN_FINAL A2) plus a
 // transcript tailer that starts at EOF and never replays old events.
-export function runSensed(claudePath, argv, { env = process.env, notifier }) {
+//
+// Cleanup is idempotent and guaranteed on every path — setup failure,
+// spawn failure, and normal exit (review finding B1).
+export async function runSensed(claudePath, argv, { env = process.env, notifier }) {
   let tailer = null;
   let currentSession = null;
+  let currentPath = null;
   const seenEventUuids = new Set(); // per-session; reset on re-bind
 
   const ipc = createHookIpc({
-    onWarn: (m) => notifier.warn(m),
+    // Runtime diagnostics are deferred to the exit summary so they never
+    // corrupt the live TUI (review finding M11).
+    onWarn: (m) => notifier.note(m),
     onSessionStart({ sessionId, transcriptPath, source }) {
       // Compaction is NOT a rebind: same file, same session — preserve the
       // tail offset and dedup state (PLAN_FINAL A2, round-3 correction).
-      if (source === 'compact' && currentSession === sessionId) return;
-      if (currentSession === sessionId && tailer && !tailer.failed) return;
+      if (source === 'compact' && sessionId === currentSession && transcriptPath === currentPath) {
+        return;
+      }
+      // Re-bind when session OR path changes (review finding M9), or when
+      // the previous binding never took.
+      if (sessionId === currentSession && transcriptPath === currentPath && tailer?.bound) {
+        return;
+      }
       bind(sessionId, transcriptPath);
     },
     onSessionEnd() {
@@ -31,6 +43,7 @@ export function runSensed(claudePath, argv, { env = process.env, notifier }) {
   function bind(sessionId, transcriptPath) {
     tailer?.close();
     currentSession = sessionId;
+    currentPath = transcriptPath;
     seenEventUuids.clear();
     tailer = createTailer(transcriptPath, {
       onLine(line) {
@@ -38,38 +51,45 @@ export function runSensed(claudePath, argv, { env = process.env, notifier }) {
         try {
           evt = JSON.parse(line);
         } catch {
-          return; // partial/garbled writes are the tailer's problem, not ours
+          return; // garbled write; the tailer already handles partials
         }
         if (!isEligibleFallback(evt)) return;
+        if (evt.sessionId !== currentSession) return; // cross-session noise
         if (seenEventUuids.has(evt.uuid)) return;
         seenEventUuids.add(evt.uuid);
         notifier.fallbackDetected(summarizeFallback(evt));
       },
       onRecovery(reason) {
-        notifier.warn(`transcript ${reason}; re-synced to end of file`);
+        notifier.note(`transcript ${reason}; re-synced to end of file`);
       },
-      onError() { /* transient stat/read errors; polling retries */ },
+      onError() { /* transient; tailer keeps retrying on its poll timer */ },
     });
-    if (tailer.failed) {
-      notifier.warn('could not open session transcript; running unwatched');
-    }
   }
 
-  const settingsPath = writeHookSettings(ipc.dir);
-  const childEnv = {
-    ...env,
-    [ACTIVE_ENV]: '1',
-    STICKY_FABLE_SOCK: ipc.sockPath,
-    STICKY_FABLE_TOKEN: ipc.token,
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    tailer?.close();
+    ipc.close();
   };
 
-  return ipc.listening.then(() =>
-    spawnMirrored(claudePath, [...argv, ...instrumentationArgs(settingsPath)], childEnv, {
-      onExit() {
-        tailer?.close();
-        ipc.close();
-        notifier.exitSummary();
+  try {
+    const settingsPath = writeHookSettings(ipc.dir, ipc.sockPath, ipc.tokenFile);
+    await ipc.listening;
+    return await spawnMirrored(
+      claudePath,
+      [...argv, ...instrumentationArgs(settingsPath)],
+      { ...env, [ACTIVE_ENV]: '1' },
+      {
+        onExit() {
+          cleanup();
+          notifier.exitSummary();
+        },
       },
-    }),
-  );
+    );
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 }

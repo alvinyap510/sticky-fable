@@ -5,22 +5,37 @@ import os from 'node:os';
 import path from 'node:path';
 
 // Secure hook IPC (PLAN_FINAL round-3 condition 4): a per-process unix
-// socket in a mode-0700 mkdtemp directory, a random shared token checked in
-// constant time, strict payload validation, and stale-hook rejection after
-// close. The relay (src/hooks/relay.js) is the only intended client.
+// socket in a mode-0700 mkdtemp directory. The shared token lives in a
+// 0600 file inside that directory and is passed to the relay as an argv
+// path — it is NEVER placed in claude's process environment, so ordinary
+// child processes of claude cannot read it (review finding H3). Payloads
+// are strictly validated; messages after close are rejected as stale.
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SESSION_START_SOURCES = new Set(['startup', 'resume', 'clear', 'compact']);
 const MAX_MESSAGE_BYTES = 64 * 1024;
+const MAX_CONNECTIONS = 8;
+const CONN_IDLE_TIMEOUT_MS = 3000;
 
 export function createHookIpc({ onSessionStart, onSessionEnd, onWarn = () => {} }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sticky-fable-'));
   const sockPath = path.join(dir, 'hook.sock');
   const token = crypto.randomBytes(32).toString('hex');
   const tokenBuf = Buffer.from(token);
+  const tokenFile = path.join(dir, 'hook.token');
+  fs.writeFileSync(tokenFile, token, { mode: 0o600 });
+
+  const connections = new Set();
   let closed = false;
+  let warnedBadToken = false;
 
   const server = net.createServer((conn) => {
+    if (closed || connections.size >= MAX_CONNECTIONS) {
+      conn.destroy();
+      return;
+    }
+    connections.add(conn);
+    conn.setTimeout(CONN_IDLE_TIMEOUT_MS, () => conn.destroy());
     let buf = '';
     conn.setEncoding('utf8');
     conn.on('data', (d) => {
@@ -29,6 +44,7 @@ export function createHookIpc({ onSessionStart, onSessionEnd, onWarn = () => {} 
     });
     conn.on('end', () => handleMessage(buf));
     conn.on('error', () => { /* relay never needs a reply */ });
+    conn.on('close', () => connections.delete(conn));
   });
 
   function handleMessage(raw) {
@@ -41,7 +57,11 @@ export function createHookIpc({ onSessionStart, onSessionEnd, onWarn = () => {} 
     }
     const claimed = Buffer.from(String(msg?.token ?? ''));
     if (claimed.length !== tokenBuf.length || !crypto.timingSafeEqual(claimed, tokenBuf)) {
-      return onWarn('hook IPC: rejected message with bad token');
+      if (!warnedBadToken) {
+        warnedBadToken = true;
+        onWarn('hook IPC: rejected message with bad token');
+      }
+      return;
     }
     const p = msg.payload;
     if (!p || typeof p !== 'object') return;
@@ -54,10 +74,21 @@ export function createHookIpc({ onSessionStart, onSessionEnd, onWarn = () => {} 
       ) {
         return onWarn('hook IPC: rejected malformed SessionStart payload');
       }
-      // Correlate path to session identity: the transcript file must be
-      // named for the session that claims it (67/67 empirically).
+      // Correlate path to session identity (filename == sessionId, 67/67
+      // empirically) and require a regular, user-owned, non-symlink file so
+      // a forged payload cannot point the tailer at an arbitrary target.
       if (path.basename(p.transcript_path) !== `${p.session_id}.jsonl`) {
         return onWarn('hook IPC: transcript_path/session_id mismatch, ignoring');
+      }
+      let st;
+      try {
+        st = fs.lstatSync(p.transcript_path);
+      } catch {
+        return onWarn('hook IPC: transcript_path not accessible, ignoring');
+      }
+      const uid = process.getuid?.();
+      if (!st.isFile() || (uid !== undefined && st.uid !== uid)) {
+        return onWarn('hook IPC: transcript_path is not a regular user-owned file, ignoring');
       }
       onSessionStart({
         sessionId: p.session_id,
@@ -78,10 +109,13 @@ export function createHookIpc({ onSessionStart, onSessionEnd, onWarn = () => {} 
   return {
     dir,
     sockPath,
-    token,
+    tokenFile,
     listening,
     close() {
+      if (closed) return;
       closed = true;
+      for (const conn of connections) conn.destroy();
+      connections.clear();
       server.close();
       fs.rmSync(dir, { recursive: true, force: true });
     },

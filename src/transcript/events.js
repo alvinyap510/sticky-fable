@@ -23,12 +23,15 @@ export function isEligibleFallback(evt) {
   );
 }
 
+const TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T[0-9:.]+Z?$/;
+
 // Privacy (PLAN_FINAL A10): only these fields may ever reach logs or
-// notifications. Never content, never apiRefusalExplanation.
+// notifications. Never content, never apiRefusalExplanation. The timestamp
+// is shape-validated since it gets printed to a terminal.
 export function summarizeFallback(evt) {
   return {
     uuid: evt.uuid,
-    timestamp: evt.timestamp,
+    timestamp: TIMESTAMP_PATTERN.test(evt.timestamp ?? '') ? evt.timestamp : null,
     originalModel: evt.originalModel,
     fallbackModel: evt.fallbackModel,
   };

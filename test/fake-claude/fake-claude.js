@@ -27,6 +27,7 @@ function fallbackEvent(extra = {}) {
     type: 'system',
     subtype: 'model_refusal_fallback',
     level: 'warning',
+    sessionId,
     uuid: crypto.randomUUID(),
     isSidechain: false,
     trigger: 'refusal',
@@ -42,6 +43,9 @@ function fallbackEvent(extra = {}) {
 const sessionId = crypto.randomUUID();
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-claude-'));
 const transcript = path.join(dir, `${sessionId}.jsonl`);
+process.on('exit', () => {
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+});
 
 // Pre-existing event: binding happens after this, so it must NOT notify.
 fs.writeFileSync(transcript, JSON.stringify(fallbackEvent()) + '\n');
