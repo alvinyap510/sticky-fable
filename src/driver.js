@@ -1,5 +1,5 @@
 import { States } from './state-machine.js';
-import { injectModel, InjectResult } from './pty/injector.js';
+import { injectModel, InjectResult, DIALOG_WAIT_MS } from './pty/injector.js';
 import {
   isModelCommandEvent,
   modelCommandOutcome,
@@ -124,7 +124,10 @@ export function createDriver({
 
     if (progress.submitted) {
       // Classify: does a switch dialog appear, or did the switch apply cleanly?
-      const clsDeadline = now() + (injectOpts.dialogWaitMs ?? 3000);
+      // Use the SAME dialog horizon as the injector (Sol BLOCKER-1) so an abort
+      // right after submit cannot finish classifying before the ~4.5s cached
+      // dialog renders — which would strand the dialog and drop user input.
+      const clsDeadline = now() + (injectOpts.dialogWaitMs ?? DIALOG_WAIT_MS);
       let sawDialog = false;
       while (now() < clsDeadline) {
         if (superseded()) return 'superseded';
@@ -217,6 +220,10 @@ export function createDriver({
 
     onSessionSwitch() { resetSessionState(); },
     onSuspend() { cancelPending('child suspended'); },
+    // The PTY child exited: abort any in-flight injection/rollback immediately
+    // so it stops awaiting timers and never writes to the dead PTY (Sol
+    // MEDIUM-1). No notification — the run is ending.
+    onChildExit() { signalAbort(); },
 
     onOutput(chunk) {
       detector.feed(chunk);
@@ -307,17 +314,36 @@ export function createDriver({
           target,
           injectOpts,
         );
-        if (result === InjectResult.SUBMITTED || result === InjectResult.CONFIRMED_DIALOG) {
-          confirmDeadline = now() + confirmTimeoutMs;
+        // ABORTED always needs rollback of any stranded phase-1 text (its whole
+        // point); it never coincides with completed confirmation (an abort that
+        // fired after verification would not have set the abort flag). For
+        // UNRESOLVED, though, the `/model` footprint may have arrived DURING the
+        // injection (state advanced past RESTORING) — that is real progress, so
+        // await confirmation instead of failing a switch that is under way.
+        const confirmProgressed = state !== States.RESTORING;
+        const awaitConfirmation =
+          result === InjectResult.SUBMITTED ||
+          result === InjectResult.CONFIRMED_DIALOG ||
+          (result === InjectResult.UNRESOLVED && confirmProgressed);
+        if (awaitConfirmation) {
+          // A stable dialog was confirmed, the prompt returned to a stable clean
+          // idle (uncached switch applied), or confirmation is already underway.
+          if (state === States.RESTORING || state === States.COMMAND_ACCEPTED) {
+            confirmDeadline = now() + confirmTimeoutMs;
+          }
         } else {
-          // ABORTED or ECHO_TIMEOUT: roll back stranded text/dialog and prove a
-          // stable clean prompt before the owner flushes buffered human input.
+          // ABORTED, ECHO_TIMEOUT, or UNRESOLVED with no confirmation progress:
+          // roll back stranded text/dialog and prove a STABLE clean prompt
+          // before the owner flushes buffered human input. Never treat
+          // absence-at-deadline as a clean submission (Sol BLOCKER-1).
           const rb = await rollback(progress, gen);
           resolvedClean = rb === 'clean';
           if (rb === 'superseded') {
             // The session changed under us; the new session owns state now.
           } else if (result === InjectResult.ECHO_TIMEOUT) {
             fail('prompt echo not observed');
+          } else if (result === InjectResult.UNRESOLVED) {
+            fail('post-submit switch state could not be resolved');
           } else if (rb === 'unclean' && !failedForSession) {
             failedForSession = true;
             state = States.FAILED;

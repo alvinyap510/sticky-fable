@@ -85,6 +85,42 @@ test('screen: an unsafe mode / cursor ESC op taints trust', () => {
   assert.equal(d2.trusted(), false);
 });
 
+test('screen: an oversized unterminated OSC taints trust, not fail-open (Sol HIGH-3)', () => {
+  const d = createPromptDetector({ cols: 40, rows: 6 });
+  d.feed('\x1b[2J\x1b[H❯ \r\n⏸ · ? for shortcuts ·');
+  assert.equal(d.trusted(), true);
+  assert.equal(d.isIdle(), true);
+  // An OSC with no terminator exceeding the 512-byte bound must taint: the
+  // bytes after it are really still invisible OSC content.
+  d.feed('\x1b]' + 'A'.repeat(600));
+  assert.equal(d.trusted(), false, 'discarding an oversized unterminated OSC must taint');
+  assert.equal(d.isIdle(), false);
+});
+
+test('screen: trust is restored after a resize at the synchronized-update boundary (Sol LOW-1)', () => {
+  const s = createScreen({ cols: 40, rows: 6 });
+  s.feed('\x1b[2J\x1b[H❯ ');
+  assert.equal(s.trusted, true);
+  s.resize(50, 8); // resize blanks the grid and drops trust
+  assert.equal(s.trusted, false);
+  // A cursor-addressed repaint alone does NOT restore trust...
+  s.feed('\x1b[1;1H❯ \x1b[2;1H⏸ ? for shortcuts');
+  assert.equal(s.trusted, false);
+  // ...but the end of a synchronized-update frame (a guaranteed-complete frame)
+  // after a resize does.
+  s.feed('\x1b[?2026h\x1b[1;1H❯ \x1b[2;1H⏸ ? for shortcuts\x1b[?2026l');
+  assert.equal(s.trusted, true);
+});
+
+test('screen: a spurious ?2026l without a prior resize does NOT restore trust', () => {
+  const s = createScreen({ cols: 40, rows: 6 });
+  s.feed('\x1b[2J\x1b[H❯ ');
+  s.feed('\x1b[5S'); // scroll up: unhandled, genuine desync -> taint
+  assert.equal(s.trusted, false);
+  s.feed('\x1b[?2026l'); // no resize armed this; must stay untrusted
+  assert.equal(s.trusted, false);
+});
+
 test('screen: entering the alternate screen taints trust until it is left', () => {
   const d = createPromptDetector({ cols: 40, rows: 6 });
   d.feed('\x1b[1;1H❯ \x1b[2;1H⏸ ? for shortcuts');

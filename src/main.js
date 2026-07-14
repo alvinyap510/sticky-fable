@@ -7,15 +7,21 @@ import { runSensed } from './sensed.js';
 import { runPty } from './pty/runner.js';
 import { spawnMirrored, ACTIVE_ENV } from './spawn-utils.js';
 
-// A nested Claude Code environment is signalled by CLAUDECODE plus the
-// child-session markers Claude Code exports to its subprocesses. A normal user
-// terminal (Terminal.app, iTerm, tmux, ssh) carries none of these.
+// A nested Claude Code environment is signalled by the markers Claude Code
+// exports to its subprocesses. A normal user terminal (Terminal.app, iTerm,
+// tmux, ssh, CI) carries none of these. Presence-with-a-non-empty-value is the
+// uniform test — an empty string is treated as unset (Sol MEDIUM-3). The full
+// observed marker set is checked, not a subset.
+const NESTED_MARKERS = [
+  'CLAUDECODE',
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDE_CODE_CHILD_SESSION',
+  'CLAUDE_CODE_BRIDGE_SESSION_ID',
+  'CLAUDE_CODE_SSE_PORT',
+];
 export function isNestedClaudeCode(env = process.env) {
-  return (
-    env.CLAUDECODE === '1' ||
-    typeof env.CLAUDE_CODE_ENTRYPOINT === 'string' ||
-    typeof env.CLAUDE_CODE_SESSION_ID === 'string'
-  );
+  return NESTED_MARKERS.some((k) => typeof env[k] === 'string' && env[k] !== '');
 }
 
 export async function main(argv, env = process.env) {

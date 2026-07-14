@@ -1,6 +1,6 @@
 # sticky-fable
 
-> Know the moment a long-running Claude Code session silently drops off your chosen model — and (soon) switch it back automatically.
+> Know the moment a long-running Claude Code session silently drops off your chosen model — and, in opt-in auto mode, switch it back automatically.
 
 **Status:** default is **notify-only** — it detects safety-classifier model fallbacks and alerts you. Automatic restoration (Stage 2) is **implemented and opt-in** via `STICKY_FABLE_MODE=auto`: it has been validated end-to-end against the real `claude` CLI (2.1.207) on macOS, but the default stays notify until the full platform + terminal matrix (Linux, more terminals) is covered.
 **Unofficial** — not affiliated with or endorsed by Anthropic.
@@ -30,7 +30,8 @@ sticky-fable --resume         # you get the idea
 
 | Invocation | Behavior |
 | --- | --- |
-| Interactive TTY (macOS/Linux) | `claude` runs with inherited stdio + the fallback detector attached |
+| Interactive TTY (macOS/Linux), notify mode | `claude` runs with inherited stdio + the fallback detector attached (no PTY) |
+| Interactive TTY (macOS/Linux), auto mode | `claude` runs under a PTY so the guarded `/model` restoration can type at a clean prompt |
 | Non-interactive / piped (`-p`, redirects, subcommands, `--` present) | Direct inherited-stdio passthrough — no instrumentation at all |
 | Windows | Direct passthrough + one warning (detector and ConPTY support deferred); requires a native `claude` executable — `.cmd`-only installs are rejected with a clear error |
 | User passed `--settings` / `--bare` / `--safe-mode` | Direct passthrough + one warning (these disable or collide with the sensor hooks — repeated `--settings` is last-wins, so ours can't coexist with yours) |

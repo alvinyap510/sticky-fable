@@ -34,6 +34,16 @@ export function createTailer(filePath, {
   let timer = null;
   let draining = false;
   let closed = false;
+  let firstBindDone = false;
+
+  // Did the transcript already exist when we started watching? A file that is
+  // created AFTER we begin watching is a brand-new session file: everything in
+  // it is post-bind, so we must read it from offset 0 or a fast first fallback
+  // written in the bind gap is lost (Sol HIGH-2). A file that ALREADY existed
+  // (e.g. an in-TUI /resume to a prior session) is seeked to EOF so its history
+  // never replays.
+  let existedAtStart = false;
+  try { existedAtStart = fs.statSync(filePath).isFile(); } catch { /* absent */ }
 
   function attachWatcher() {
     watcher?.close();
@@ -78,7 +88,12 @@ export function createTailer(filePath, {
       return false;
     }
     ino = st.ino;
-    offset = st.size; // EOF baseline: no replay, ever
+    // First bind to a genuinely-new file → read from the start (no history to
+    // skip, and the bind-gap fallback must not be lost). Every other case —
+    // a pre-existing transcript, or a truncation/replacement recovery — seeks
+    // EOF so nothing already-written replays.
+    offset = (!firstBindDone && !existedAtStart) ? 0 : st.size;
+    firstBindDone = true;
     decoder = new StringDecoder('utf8');
     attachWatcher();
     if (reason) onRecovery(reason);

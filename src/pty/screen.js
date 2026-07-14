@@ -20,6 +20,11 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
   let savedCr = 0, savedCc = 0; // DECSC/DECRC cursor save-restore
   let epoch = 0; // increments on erase-display / screen churn — monotonic
   let trusted = true; // false after an op that could desync the model
+  // Set true when a resize blanked the grid; the NEXT complete synchronized-update
+  // frame (`?2026l`) re-establishes a trust baseline (Sol LOW-1). Only a resize
+  // arms this — a genuine desync (unhandled cursor op) never does, so desync
+  // protection is unchanged.
+  let resizePending = false;
   const decoder = new StringDecoder('utf8');
   let esc = ''; // pending partial escape sequence across chunks
 
@@ -109,7 +114,16 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
     if (t === '[') return handleCSI(rest); // CSI
     if (t === ']') { // OSC ... (BEL | ST)
       const end = rest.search(/\x07|\x1b\\/);
-      if (end === -1) return rest.length < 512 ? -1 : rest.length;
+      if (end === -1) {
+        // Terminator not in this chunk. Keep deferring while plausibly
+        // mid-sequence; but once the unterminated OSC exceeds the bound we give
+        // up and discard it — and MUST taint, because the following chunk's
+        // bytes are really still invisible OSC content that we would otherwise
+        // paint into the grid and could fake an idle prompt (Sol HIGH-3).
+        if (rest.length < 512) return -1;
+        trusted = false;
+        return rest.length;
+      }
       return end + (rest[end] === '\x07' ? 1 : 2);
     }
     if ('()#'.includes(t)) return rest.length >= 3 ? 3 : -1; // charset select (no grid effect)
@@ -129,8 +143,12 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
     const m = /^\x1b\[([0-9;:<=>?]*)([ -/]*)([@-~])/.exec(rest);
     if (!m) {
       // Could be an incomplete sequence (defer) or genuine junk. Defer while
-      // plausibly incomplete; otherwise drop the ESC and continue.
-      return rest.length < 64 ? -1 : 2;
+      // plausibly incomplete; once it exceeds the bound, give up — but taint,
+      // since consuming only ESC[ leaves the unparsed parameter bytes to be
+      // painted as text (fail-open, Sol HIGH-3).
+      if (rest.length < 64) return -1;
+      trusted = false;
+      return 2;
     }
     const params = m[1].replace(/[?<=>:]/g, '');
     const nums = params.split(';').map((p) => (p === '' ? undefined : parseInt(p, 10)));
@@ -169,6 +187,14 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
         if (ALT_SCREEN.has(p)) {
           if (final === 'h') { epoch++; trusted = false; }
           else { grid = blank(height, width); cr = 0; cc = 0; epoch++; trusted = true; }
+        } else if (p === '?2026' && final === 'l' && resizePending) {
+          // End of a synchronized-update frame after a resize: the frame is
+          // complete and atomic, so the reconstructed grid is a valid baseline
+          // again. (Restoring only at this boundary avoids trusting a partial
+          // repaint.) A resize with no synchronized update simply stays
+          // untrusted until the next ED2/clear — a safe degradation.
+          resizePending = false;
+          trusted = true;
         } else if (!SAFE_MODES.has(p)) {
           trusted = false;
         }
@@ -191,7 +217,7 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
 
   return {
     feed,
-    resize(c, r) { width = Math.max(20, c); height = Math.max(4, r); grid = blank(height, width); cr = 0; cc = 0; trusted = false; },
+    resize(c, r) { width = Math.max(20, c); height = Math.max(4, r); grid = blank(height, width); cr = 0; cc = 0; trusted = false; resizePending = true; epoch++; },
     lines,
     get epoch() { return epoch; },
     get trusted() { return trusted; },

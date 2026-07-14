@@ -57,6 +57,10 @@ export function createPtyTransport(backend, { file, args, cwd, env, cols = 80, r
   });
 
   return {
+    // The PTY child is a session leader (node-pty calls setsid), so its pid is
+    // also its process-group id: signalling -pid reaches the whole foreground
+    // group, including tool subprocesses (Sol HIGH-5).
+    pid: child.pid,
     write(data) {
       child.write(typeof data === 'string' ? data : Buffer.from(data).toString('utf8'));
     },
@@ -72,6 +76,17 @@ export function createPtyTransport(backend, { file, args, cwd, env, cols = 80, r
     pause() { try { child.pause?.(); } catch { /* ignore */ } },
     resume() { try { child.resume?.(); } catch { /* ignore */ } },
     kill(signal) {
+      try { child.kill(signal); } catch { /* already gone */ }
+    },
+    // Deliver a signal to the child's whole process GROUP (foreground job),
+    // not just its leader — so job control and termination reach descendants
+    // like an in-flight tool subprocess (Sol HIGH-5). Falls back to the leader
+    // if the group send fails (e.g. the group is already gone).
+    killGroup(signal) {
+      const pid = child.pid;
+      if (typeof pid === 'number' && pid > 1) {
+        try { process.kill(-pid, signal); return; } catch { /* fall through */ }
+      }
       try { child.kill(signal); } catch { /* already gone */ }
     },
     exited,

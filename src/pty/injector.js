@@ -17,9 +17,19 @@
 export const InjectResult = Object.freeze({
   ECHO_TIMEOUT: 'ECHO_TIMEOUT', // phase-2 echo never seen; nothing submitted
   ABORTED: 'ABORTED', // aborted before/after a write; may be mid-sequence
-  SUBMITTED: 'SUBMITTED', // `\r` sent; no dialog appeared
+  SUBMITTED: 'SUBMITTED', // `\r` sent; prompt returned to a STABLE clean idle (no dialog)
   CONFIRMED_DIALOG: 'CONFIRMED_DIALOG', // dialog rendered + confirmed
+  UNRESOLVED: 'UNRESOLVED', // `\r` sent but neither a stable dialog nor a stable idle
+                            // appeared within the dialog horizon — state UNKNOWN,
+                            // fail closed (review Sol BLOCKER-1: never treat
+                            // absence-at-deadline as a clean submission).
 });
+
+// One shared dialog horizon used by BOTH the injector's post-submit wait and the
+// driver's abort rollback, so an abort right after submit can't finish
+// classifying before the empirically observed ~4.5s cached-dialog render (Sol
+// BLOCKER-1). Comfortably exceeds the observed latency.
+export const DIALOG_WAIT_MS = 8000;
 
 export async function injectModel(
   {
@@ -32,9 +42,16 @@ export async function injectModel(
   },
   target,
   // dialogWaitMs must comfortably exceed how long real claude takes to render
-  // the cached-switch dialog after submit: measured ~4.5s at 2.1.207, so 8000ms
-  // leaves margin on a loaded machine (Stage-2 gate finding).
-  { echoTimeoutMs = 4000, dialogWaitMs = 8000, dialogStableMs = 150, pollMs = 50 } = {},
+  // the cached-switch dialog after submit: measured ~4.5s at 2.1.207 (Stage-2
+  // gate finding). submitIdleStableMs is a SEPARATE, longer stability floor for
+  // treating a no-dialog idle as a genuine "switch applied" (not a mid-render
+  // idle flicker): the observed behavior is that claude keeps `/model <t>` in
+  // the box until the dialog appears, so a stable idle means the command
+  // completed with no dialog.
+  {
+    echoTimeoutMs = 4000, dialogWaitMs = DIALOG_WAIT_MS,
+    dialogStableMs = 150, submitIdleStableMs = 500, pollMs = 50,
+  } = {},
 ) {
   // `progress` is mutated so the caller knows how far we got and can roll back
   // any stranded input-line text or an open dialog (review B1).
@@ -82,12 +99,18 @@ export async function injectModel(
     } else if (promptIdle && promptIdle()) {
       dialogStableSince = null;
       if (idleStableSince === null) idleStableSince = now();
-      if (now() - idleStableSince >= dialogStableMs) return InjectResult.SUBMITTED;
+      // Require a LONGER stable idle than a dialog needs, so a brief mid-render
+      // idle can't be mistaken for a completed no-dialog switch (Sol BLOCKER-1).
+      if (now() - idleStableSince >= submitIdleStableMs) return InjectResult.SUBMITTED;
     } else {
       dialogStableSince = null;
       idleStableSince = null;
     }
     await delay(pollMs);
   }
-  return InjectResult.SUBMITTED;
+  // Deadline reached with neither a stable dialog nor a stable idle: the switch
+  // state is UNKNOWN. Do NOT report a clean submission (that would flush buffered
+  // human input into a possibly-open modal). Fail closed via the caller's
+  // rollback (Sol BLOCKER-1).
+  return InjectResult.UNRESOLVED;
 }

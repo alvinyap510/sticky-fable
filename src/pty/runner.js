@@ -37,12 +37,16 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
   let tailer = null;
   let currentSession = null;
   let currentPath = null;
+  let childExited = false;
   const seenEventUuids = new Set();
   const inputBuffer = []; // human bytes held during an injection transaction
+  let inputOverflowed = false; // latched once a transaction's buffer overflows
 
   const driver = createDriver({
     now, delay,
-    write: (s) => pty.write(s),
+    // Once the child is gone, every write is a no-op: an in-flight injection or
+    // rollback must never write to a dead PTY (Sol MEDIUM-1).
+    write: (s) => { if (!childExited) pty.write(s); },
     detector, notifier, restoreTarget,
     onInjectionEnd: resolveBufferedInput,
   });
@@ -55,6 +59,7 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
   // transaction is honored only now, after rollback, so we never suspend with a
   // half-injected line on screen (review round-4 B1).
   function resolveBufferedInput(resolvedClean) {
+    if (childExited) { inputBuffer.length = 0; return; } // nothing to flush into
     if (resolvedClean) {
       while (inputBuffer.length) pty.write(inputBuffer.shift());
     } else if (inputBuffer.length) {
@@ -94,7 +99,13 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
       if (sessionId === currentSession && transcriptPath === currentPath && tailer?.bound) return;
       bind(sessionId, transcriptPath);
     },
-    onEvent({ name }) {
+    onEvent({ name, sessionId }) {
+      // Correlate every lifecycle hook to the CURRENTLY bound session (Sol
+      // HIGH-4). SessionStart establishes/rebinds the session and is handled
+      // above; a delayed Stop/UserPromptSubmit/Notification/PreCompact carrying
+      // a different (or missing) session id — e.g. a straggler from a session we
+      // just switched away from — must not mutate the new session's driver.
+      if (currentSession != null && sessionId != null && sessionId !== currentSession) return;
       if (name === 'Stop') driver.onTurnComplete();
       else if (name === 'UserPromptSubmit') { driver.onTurnStart(); driver.onUserActivity(); }
       else if (name === 'Notification') driver.setDialogOpen(true);
@@ -140,15 +151,25 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     if (driver.injectionActive()) {
       if (human) {
         driver.onUserActivity(); // aborts the in-flight injection + cancels
-        // Buffer for delivery once the transaction resolves cleanly. Cap it so
-        // a flood during a stuck injection can't grow without bound.
+        // Buffer for delivery once the transaction resolves cleanly. Account for
+        // THIS chunk's size (Sol MEDIUM-2) so a single oversized chunk can't
+        // bypass the cap, and on overflow drop the WHOLE buffered transaction
+        // (never flush a truncated paste, which could strand claude in paste
+        // mode) with one warning, rather than silently dropping later chunks.
         const size = inputBuffer.reduce((n, d) => n + d.length, 0);
-        if (size < MAX_INPUT_BUFFER) inputBuffer.push(data);
+        if (size + data.length <= MAX_INPUT_BUFFER) {
+          inputBuffer.push(data);
+        } else if (!inputOverflowed) {
+          inputOverflowed = true;
+          inputBuffer.length = 0;
+          notifier.note('input during a model-restore exceeded the buffer and was dropped; please re-enter it');
+        }
       } else {
         pty.write(data); // terminal auto-response: pass straight through
       }
       return;
     }
+    inputOverflowed = false;
     pty.write(data);
     if (human) driver.onUserActivity();
   };
@@ -163,10 +184,14 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
   // wrapper, restoring the prior terminal mode first so the shell never sees a
   // raw terminal while stopped; re-raise the stop so we actually suspend. On
   // SIGCONT: re-enter raw mode, resume the child, resize, reset quiescence.
+  // Job control and termination target the child's whole process GROUP, not
+  // just its leader, so a stop/term/hup also reaches an in-flight tool
+  // subprocess instead of orphaning it (Sol HIGH-5).
+  const signalChild = (sig) => { try { pty?.killGroup(sig); } catch { /* ignore */ } };
   const suspendSelf = () => {
     driver.onSuspend();
     try { if (rawSet && stdin.isTTY) stdin.setRawMode(prevRaw === true); } catch { /* ignore */ }
-    try { pty?.kill('SIGTSTP'); } catch { /* ignore */ } // stop the child
+    signalChild('SIGTSTP'); // stop the child's whole group
     process.removeListener('SIGTSTP', onSigtstp);
     try { process.kill(process.pid, 'SIGTSTP'); } catch { /* ignore */ } // stop self
   };
@@ -174,12 +199,12 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
   const onSigcont = () => {
     driver.onSuspend();
     try { if (stdin.isTTY) { stdin.setRawMode(true); rawSet = true; } } catch { /* ignore */ }
-    try { pty?.kill('SIGCONT'); } catch { /* ignore */ } // resume the child
+    signalChild('SIGCONT'); // resume the child's whole group
     process.on('SIGTSTP', onSigtstp);
     installed.push(['SIGTSTP', onSigtstp]);
     onResize();
   };
-  const forwardSignal = (sig) => () => { try { pty?.kill(sig); } catch { /* ignore */ } };
+  const forwardSignal = (sig) => () => signalChild(sig);
 
   try {
     const settingsPath = writeHookSettings(ipc.dir, ipc.sockPath, ipc.tokenFile);
@@ -231,6 +256,11 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     })();
 
     const { exitCode, signal } = await pty.exited;
+    // Child is gone: stop writing to the dead PTY and abort any in-flight
+    // injection/rollback before tearing down (Sol MEDIUM-1).
+    childExited = true;
+    ticking = false;
+    try { driver.onChildExit(); } catch { /* ignore */ }
     cleanup();
     try { notifier.exitSummary(); } catch { /* ignore */ }
 

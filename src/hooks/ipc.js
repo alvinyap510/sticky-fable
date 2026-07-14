@@ -4,12 +4,22 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-// Secure hook IPC (PLAN_FINAL round-3 condition 4): a per-process unix
-// socket in a mode-0700 mkdtemp directory. The shared token lives in a
-// 0600 file inside that directory and is passed to the relay as an argv
-// path — it is NEVER placed in claude's process environment, so ordinary
-// child processes of claude cannot read it (review finding H3). Payloads
-// are strictly validated; messages after close are rejected as stale.
+// Hook IPC (PLAN_FINAL round-3 condition 4): a per-process unix socket in a
+// mode-0700 mkdtemp directory. The shared token lives in a 0600 file inside
+// that directory and is passed to the relay as an argv path (not via claude's
+// environment, so it does not leak through `env`-dumping tools or the
+// transcript). Payloads are strictly validated; messages after close are
+// rejected as stale; every non-SessionStart hook is session-correlated by the
+// runner before it can mutate driver state.
+//
+// Threat model (honest scope, Sol HIGH-4): the token authenticates the socket
+// against OTHER local users and the network, and frames/validates messages. It
+// is NOT a defense against a process running as the SAME uid as claude —
+// mode-0600 does not stop a same-uid reader, and claude's own tool subprocesses
+// run as that uid. A same-uid adversary can already read every transcript and
+// write to the PTY directly, so it is strictly more capable than this channel;
+// we do not claim to defend against it. Do not describe this as isolating the
+// wrapper from claude's descendants.
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SESSION_START_SOURCES = new Set(['startup', 'resume', 'clear', 'compact']);

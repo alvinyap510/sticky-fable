@@ -58,12 +58,21 @@ export function isModelCommandEvent(evt, target) {
   return !!m && m[1] === target;
 }
 
-// The stdout/stderr sibling: distinguishes accepted from rejected.
+// The success stdout claude writes for an accepted `/model`, e.g.
+// "<local-command-stdout>Set model to [1mFable 5[22m and saved as your default
+// for new sessions</local-command-stdout>" (captured real at 2.1.204/2.1.207).
+// Requiring this exact shape — not merely ANY local-command stdout — stops an
+// unrelated local-command output from falsely confirming a switch that was
+// actually rejected screen-only (Sol HIGH-1).
+const MODEL_SET_STDOUT = /<local-command-stdout>[^<]*\bSet model to\b/i;
+
+// The stdout/stderr sibling: distinguishes accepted from rejected. Only a
+// genuine "Set model to …" stdout counts as success.
 export function modelCommandOutcome(evt) {
   const c = userContentString(evt);
   if (!c || evt.type !== 'user') return null;
-  if (c.includes('<local-command-stdout>')) return 'ok';
   if (c.includes('<local-command-stderr>')) return 'error';
+  if (MODEL_SET_STDOUT.test(c)) return 'ok';
   return null;
 }
 

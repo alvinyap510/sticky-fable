@@ -10,7 +10,7 @@ import { classify } from '../src/classify.js';
 import { isNestedClaudeCode } from '../src/main.js';
 import { shellQuote } from '../src/hooks/inject.js';
 import { loadConfig, makeRestoreTarget, MODEL_PATTERN } from '../src/config.js';
-import { isEligibleFallback, summarizeFallback } from '../src/transcript/events.js';
+import { isEligibleFallback, summarizeFallback, modelCommandOutcome } from '../src/transcript/events.js';
 import { createTailer } from '../src/transcript/tailer.js';
 import { parseVersion, sensorsSupported } from '../src/version.js';
 
@@ -43,6 +43,13 @@ test('isNestedClaudeCode: detects a nested Claude Code environment, not a plain 
   assert.equal(isNestedClaudeCode({ CLAUDECODE: '1' }), true);
   assert.equal(isNestedClaudeCode({ CLAUDE_CODE_ENTRYPOINT: 'cli' }), true);
   assert.equal(isNestedClaudeCode({ CLAUDE_CODE_SESSION_ID: 'abc' }), true);
+  // Full observed marker set, consistent present-and-non-empty semantics (Sol MEDIUM-3).
+  assert.equal(isNestedClaudeCode({ CLAUDE_CODE_CHILD_SESSION: '1' }), true);
+  assert.equal(isNestedClaudeCode({ CLAUDE_CODE_BRIDGE_SESSION_ID: 'x' }), true);
+  assert.equal(isNestedClaudeCode({ CLAUDE_CODE_SSE_PORT: '8080' }), true);
+  // An empty-string marker is treated as unset, not nested.
+  assert.equal(isNestedClaudeCode({ CLAUDE_CODE_ENTRYPOINT: '' }), false);
+  assert.equal(isNestedClaudeCode({ CLAUDECODE: '' }), false);
 });
 
 test('shellQuote: survives hostile paths through a real POSIX shell', () => {
@@ -96,6 +103,15 @@ test('events: eligibility predicate enforces every clause', () => {
 test('events: summary never carries content fields', () => {
   const s = summarizeFallback(goodEvent());
   assert.deepEqual(Object.keys(s).sort(), ['fallbackModel', 'originalModel', 'timestamp', 'uuid']);
+});
+
+test('events: only a real "Set model to" stdout confirms; unrelated stdout does not (Sol HIGH-1)', () => {
+  const user = (content) => ({ type: 'user', isSidechain: false, message: { role: 'user', content } });
+  assert.equal(modelCommandOutcome(user('<local-command-stdout>Set model to \x1b[1mFable 5\x1b[22m and saved as your default</local-command-stdout>')), 'ok');
+  assert.equal(modelCommandOutcome(user('<local-command-stderr>Unknown model</local-command-stderr>')), 'error');
+  // An unrelated local-command stdout must NOT falsely verify a rejected switch.
+  assert.equal(modelCommandOutcome(user('<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>')), null);
+  assert.equal(modelCommandOutcome(user('<local-command-stdout>Bye!</local-command-stdout>')), null);
 });
 
 test('version: parse + exact-allowlist capability gate with env escape hatch', () => {
@@ -183,7 +199,7 @@ test('tailer: recovers when the file is REPLACED (new inode), no replay', async 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('tailer: waits for a not-yet-created file, then binds at its EOF', async () => {
+test('tailer: a file created AFTER watching starts is read from offset 0 (bind gap)', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tailer-test-'));
   const file = path.join(dir, 'later.jsonl');
 
@@ -192,12 +208,15 @@ test('tailer: waits for a not-yet-created file, then binds at its EOF', async ()
   assert.equal(tailer.bound, false);
 
   await new Promise((r) => setTimeout(r, 80));
-  // File appears with pre-existing content: must bind at EOF, no replay.
-  fs.writeFileSync(file, 'PRE-EXISTING\n');
+  // The file did not exist when we started watching, so everything it now
+  // contains is post-bind (a brand-new session file). It must be read from the
+  // start — a fast first fallback written in the bind gap must NOT be lost
+  // (Sol HIGH-2), unlike a pre-existing transcript which is seeked to EOF.
+  fs.writeFileSync(file, 'bind-gap-line\n');
   await waitFor(() => tailer.bound);
   fs.appendFileSync(file, 'live-line\n');
-  await waitFor(() => lines.length === 1);
-  assert.deepEqual(lines, ['live-line']);
+  await waitFor(() => lines.length === 2);
+  assert.deepEqual(lines, ['bind-gap-line', 'live-line']);
 
   tailer.close();
   fs.rmSync(dir, { recursive: true, force: true });

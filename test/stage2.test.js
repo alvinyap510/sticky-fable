@@ -114,15 +114,26 @@ test('input classifier: human vs terminal auto-responses', () => {
 
 function fakeClock() { let t = 0; return { now: () => t, delay: async (ms) => { t += ms; } }; }
 
-test('injector: no dialog => SUBMITTED', async () => {
+test('injector: no dialog but STABLE idle => SUBMITTED (uncached switch applied)', async () => {
   const clk = fakeClock(); const writes = []; let echoed = false;
   const r = await injectModel({
     write: (s) => { writes.push(s); if (s.startsWith('/model')) echoed = true; },
-    sawEcho: () => echoed, switchDialogReady: () => false, isAborted: () => false,
-    now: clk.now, delay: clk.delay,
-  }, 'claude-fable-5', { echoTimeoutMs: 1000, dialogWaitMs: 500, pollMs: 50 });
+    sawEcho: () => echoed, switchDialogReady: () => false, promptIdle: () => true,
+    isAborted: () => false, now: clk.now, delay: clk.delay,
+  }, 'claude-fable-5', { echoTimeoutMs: 1000, dialogWaitMs: 2000, submitIdleStableMs: 100, pollMs: 50 });
   assert.equal(r, InjectResult.SUBMITTED);
   assert.deepEqual(writes, ['/model claude-fable-5', '\r']);
+});
+
+test('injector: no dialog AND never idle => UNRESOLVED, fail closed (Sol BLOCKER-1)', async () => {
+  const clk = fakeClock(); const writes = []; let echoed = false;
+  const r = await injectModel({
+    write: (s) => { writes.push(s); if (s.startsWith('/model')) echoed = true; },
+    sawEcho: () => echoed, switchDialogReady: () => false, promptIdle: () => false,
+    isAborted: () => false, now: clk.now, delay: clk.delay,
+  }, 'claude-fable-5', { echoTimeoutMs: 1000, dialogWaitMs: 500, submitIdleStableMs: 100, pollMs: 50 });
+  assert.equal(r, InjectResult.UNRESOLVED);
+  assert.deepEqual(writes, ['/model claude-fable-5', '\r']); // submitted, but never confirmed clean
 });
 
 test('injector: stable dialog => confirmed with one more Enter', async () => {
@@ -177,7 +188,7 @@ function makeHarness({ autoEcho = true } = {}) {
     now: clk.now, delay: clk.delay,
     write: (s) => { writes.push(s); if (autoEcho && s.startsWith('/model')) detState.echo = true; },
     detector, notifier, restoreTarget: makeRestoreTarget(null),
-    quiesceMs: 100, injectOpts: { echoTimeoutMs: 500, dialogWaitMs: 200, dialogStableMs: 20, pollMs: 20 },
+    quiesceMs: 100, injectOpts: { echoTimeoutMs: 500, dialogWaitMs: 400, dialogStableMs: 20, submitIdleStableMs: 40, pollMs: 20 },
   });
   driver.onBind(SESSION);
   return { clk, writes, notes, verified, failures, detState, driver };
