@@ -53,8 +53,11 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
 
   // When an injection transaction fully unwinds, honor a Ctrl-Z that arrived
   // DURING it — only now, after any rollback, so we never suspend with a
-  // half-injected line on screen (review round-4 B1).
+  // half-injected line on screen (review round-4 B1). Also re-arm the drop
+  // warning so a subsequent restoration warns afresh even with no intervening
+  // input (Sol re-review LOW-1).
   function onRestorationEnd() {
+    inputDropWarned = false;
     if (pendingSuspend) { pendingSuspend = false; suspendSelf(); }
   }
 
@@ -137,10 +140,15 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     // SIGTSTP (review B2). Intercept it — never forward or buffer it.
     if (data.includes(0x1a)) {
       if (driver.injectionActive()) {
-        // Abort the transaction and suspend only AFTER rollback completes, so
-        // we never stop with a half-injected line on screen (review-4 B1).
+        // Abort the transaction, then suspend. If we are mid-INJECTION the
+        // injector's finally (onRestorationEnd) will honor pendingSuspend after
+        // rollback, so we never stop with a half-injected line (review-4 B1).
+        // If we were only AWAITING confirmation, cancelling unblocks
+        // synchronously and no finally will run — suspend now (Sol re-review
+        // MEDIUM-1).
         pendingSuspend = true;
         driver.onUserActivity();
+        if (!driver.injectionActive() && pendingSuspend) { pendingSuspend = false; suspendSelf(); }
       } else {
         suspendSelf();
       }

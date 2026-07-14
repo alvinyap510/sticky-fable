@@ -139,10 +139,10 @@ export function createTailer(filePath, {
     try {
       if (fd === null) {
         // A pending recovery reason (from a post-bind read failure) is surfaced
-        // on THIS reopen so the owner learns a gap may have occurred.
-        const reason = pendingRecoveryReason;
-        pendingRecoveryReason = null;
-        tryOpen(reason);
+        // on THIS reopen so the owner learns a gap may have occurred. Keep the
+        // reason until a reopen actually SUCCEEDS — a transient reopen failure
+        // must not lose the gap signal (Sol re-review HIGH-2).
+        if (tryOpen(pendingRecoveryReason)) pendingRecoveryReason = null;
         return;
       }
       let st;

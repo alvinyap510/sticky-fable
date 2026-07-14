@@ -126,25 +126,19 @@ export function createDriver({
     const superseded = () => gen !== sessionGen || terminated;
 
     if (progress.submitted) {
-      // A CR was sent, so a cached switch may show its dialog after ~4.5s. Watch
-      // the FULL shared dialog horizon for one and Escape it — do NOT break out
-      // on a transient idle, or a dialog rendering later would be stranded while
-      // we already declared clean and released input (Sol re-review BLOCKER-1).
-      // A stable idle held for the whole idle floor means the switch settled
-      // with no dialog; only then do we stop watching early.
-      const idleFloor = injectOpts.submitIdleStableMs ?? 500;
+      // A CR was sent, so a cached switch may render its dialog as late as ~4.5s.
+      // Watch the FULL shared dialog horizon for one and Escape it — do NOT
+      // shortcut on a transient idle (Sol re-review BLOCKER-1): a dialog
+      // rendering after an early exit would be stranded, and once input unblocks
+      // the user's next keystroke would land in it. If the switch instead
+      // resolved with no dialog, the horizon simply elapses; the stability check
+      // below then confirms the clean prompt. The block is only paid on the rare
+      // abort-during-restoration path.
       const clsDeadline = now() + (injectOpts.dialogWaitMs ?? DIALOG_WAIT_MS);
       let sawDialog = false;
-      let idleSince = null;
       while (now() < clsDeadline) {
         if (superseded()) return 'superseded';
         if (detector.switchDialogReady() || detector.looksLikeDialog()) { sawDialog = true; break; }
-        if (detector.isIdle()) {
-          if (idleSince === null) idleSince = now();
-          if (now() - idleSince >= idleFloor) break; // settled, no dialog coming
-        } else {
-          idleSince = null;
-        }
         await delay(pollMs);
       }
       if (sawDialog) {
@@ -334,10 +328,12 @@ export function createDriver({
         // ABORTED always needs rollback of any stranded phase-1 text (its whole
         // point); it never coincides with completed confirmation (an abort that
         // fired after verification would not have set the abort flag). For
-        // UNRESOLVED, though, the `/model` footprint may have arrived DURING the
-        // injection (state advanced past RESTORING) — that is real progress, so
-        // await confirmation instead of failing a switch that is under way.
-        const confirmProgressed = state !== States.RESTORING;
+        // UNRESOLVED, defer to confirmation ONLY if the `/model` footprint
+        // genuinely arrived during the injection — i.e. we are specifically in
+        // COMMAND_ACCEPTED awaiting stdout. Any other non-RESTORING state
+        // (a cancel/reset/new-fallback racing the deadline) is NOT progress and
+        // must take the rollback path (Sol re-review MEDIUM-1).
+        const confirmProgressed = state === States.COMMAND_ACCEPTED && confirmPhase === 'await-stdout';
         const awaitConfirmation =
           result === InjectResult.SUBMITTED ||
           result === InjectResult.CONFIRMED_DIALOG ||

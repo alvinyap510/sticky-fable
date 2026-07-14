@@ -28,9 +28,12 @@ export function routeSessionStart({ sessionId, transcriptPath, source }, current
   if (source === 'compact') return { action: 'ignore' };
 
   if (source === 'startup') {
-    if (!boundNow) return { action: 'bind' };
-    if (matchesCurrent && !current.bound) return { action: 'bind' };
-    return { action: 'ignore' };
+    // Bind only when we have NOTHING yet. A duplicate startup while a tailer
+    // already exists (bound OR still polling for a not-yet-created file) must be
+    // ignored — rebuilding the tailer would re-seek EOF and could drop bind-gap
+    // events (Sol re-review HIGH-4). The tailer retries on its own poll timer,
+    // so a binding that "never took" needs no rebind here.
+    return boundNow ? { action: 'ignore' } : { action: 'bind' };
   }
 
   if (source === 'clear') {
