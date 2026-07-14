@@ -17,6 +17,7 @@ export async function runSensed(claudePath, argv, { env = process.env, notifier 
   let currentSession = null;
   let currentPath = null;
   const seenEventUuids = new Set(); // per-session; reset on re-bind
+  const seenSessions = new Set(); // every session id bound to (router backward-rebind guard)
 
   const ipc = createHookIpc({
     // Runtime diagnostics are deferred to the exit summary so they never
@@ -27,8 +28,9 @@ export async function runSensed(claudePath, argv, { env = process.env, notifier 
       // compaction is never a rebind; startup binds only while unbound;
       // clear/resume are the only forward transitions; a stale/foreign
       // SessionStart can never rebind backward.
-      const { action } = routeSessionStart(p, { sessionId: currentSession, path: currentPath, bound: !!tailer?.bound });
+      const { action } = routeSessionStart(p, { sessionId: currentSession, path: currentPath, bound: !!tailer?.bound }, seenSessions);
       if (action === 'ignore') return;
+      seenSessions.add(p.sessionId);
       bind(p.sessionId, p.transcriptPath, p.source);
     },
     onSessionEnd() {

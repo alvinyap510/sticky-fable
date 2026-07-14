@@ -40,6 +40,11 @@ export function createTailer(filePath, {
   let draining = false;
   let closed = false;
   let firstBindDone = false;
+  // Set when a POST-bind read fails (EBADF etc.) and we had to unbind: the next
+  // reopen seeks EOF and may skip events written before it, so it must surface a
+  // recovery/sensor-gap rather than rebind silently (Sol re-review HIGH-2). Not
+  // set for the expected initial ENOENT wait (no binding yet, nothing missed).
+  let pendingRecoveryReason = null;
 
   // Did the transcript already exist when we started watching? A file that is
   // created AFTER we begin watching is a brand-new session file: everything in
@@ -133,7 +138,11 @@ export function createTailer(filePath, {
     draining = true;
     try {
       if (fd === null) {
-        tryOpen(null);
+        // A pending recovery reason (from a post-bind read failure) is surfaced
+        // on THIS reopen so the owner learns a gap may have occurred.
+        const reason = pendingRecoveryReason;
+        pendingRecoveryReason = null;
+        tryOpen(reason);
         return;
       }
       let st;
@@ -154,6 +163,7 @@ export function createTailer(filePath, {
       }
     } catch (err) {
       onError(err);
+      pendingRecoveryReason = 'read-error'; // reopen will surface a sensor gap
       unbind(); // e.g. EBADF; rebind at EOF on the next tick
     } finally {
       draining = false;

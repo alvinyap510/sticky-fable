@@ -10,8 +10,6 @@ import { createPromptDetector } from './prompt-detector.js';
 import { containsHumanInput } from './input-classifier.js';
 import { createDriver } from '../driver.js';
 
-const MAX_INPUT_BUFFER = 64 * 1024; // cap buffered human input during injection
-
 // Inverse of os.constants.signals: number -> name, for mirroring any child
 // signal death onto the wrapper (review M8).
 const SIGNAL_NAME = Object.fromEntries(
@@ -40,8 +38,7 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
   let currentPath = null;
   let childExited = false;
   const seenEventUuids = new Set();
-  const inputBuffer = []; // human bytes held during an injection transaction
-  let inputOverflowed = false; // latched once a transaction's buffer overflows
+  const seenSessions = new Set(); // every session id we have bound to (router guard)
 
   const driver = createDriver({
     now, delay,
@@ -49,25 +46,15 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     // rollback must never write to a dead PTY (Sol MEDIUM-1).
     write: (s) => { if (!childExited) pty.write(s); },
     detector, notifier, restoreTarget,
-    onInjectionEnd: resolveBufferedInput,
+    onInjectionEnd: onRestorationEnd,
   });
 
   let pendingSuspend = false;
 
-  // After an injection transaction ends, either flush the buffered human input
-  // (the screen was proven clean) or discard it and warn (review B1) — never
-  // flush Enter/paste into an unproven screen. A Ctrl-Z that arrived DURING the
-  // transaction is honored only now, after rollback, so we never suspend with a
+  // When an injection transaction fully unwinds, honor a Ctrl-Z that arrived
+  // DURING it — only now, after any rollback, so we never suspend with a
   // half-injected line on screen (review round-4 B1).
-  function resolveBufferedInput(resolvedClean) {
-    inputOverflowed = false; // reset the latch at each transaction boundary
-    if (childExited) { inputBuffer.length = 0; return; } // nothing to flush into
-    if (resolvedClean) {
-      while (inputBuffer.length) pty.write(inputBuffer.shift());
-    } else if (inputBuffer.length) {
-      inputBuffer.length = 0;
-      notifier.note('input during a failed model-restore was not delivered; please re-enter it');
-    }
+  function onRestorationEnd() {
     if (pendingSuspend) { pendingSuspend = false; suspendSelf(); }
   }
 
@@ -104,9 +91,10 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
   const ipc = createHookIpc({
     onWarn: (m) => notifier.note(m),
     onSessionStart(p) {
-      const { action } = routeSessionStart(p, { sessionId: currentSession, path: currentPath, bound: !!tailer?.bound });
+      const { action } = routeSessionStart(p, { sessionId: currentSession, path: currentPath, bound: !!tailer?.bound }, seenSessions);
       if (action === 'ignore') return;
       if (action === 'switch-bind') driver.onSessionSwitch();
+      seenSessions.add(p.sessionId);
       bind(p.sessionId, p.transcriptPath, p.source);
     },
     onEvent({ name, sessionId }) {
@@ -142,6 +130,8 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     try { ipc.close(); } catch { /* ignore */ }
   }
 
+  let inputDropWarned = false; // one warning per restoration that drops input
+
   const onStdin = (data) => {
     // Interactive Ctrl-Z arrives as a raw byte (0x1a) in raw mode, not as
     // SIGTSTP (review B2). Intercept it — never forward or buffer it.
@@ -159,27 +149,23 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     const human = containsHumanInput(data);
     if (driver.injectionActive()) {
       if (human) {
-        driver.onUserActivity(); // aborts the in-flight injection + cancels
-        // Once this transaction's buffer has overflowed, DROP every further
-        // human chunk (Sol re-review MEDIUM-2): re-buffering a later small chunk
-        // would flush a suffix of an oversized paste and re-create the
-        // truncated-paste hazard. Account for THIS chunk's size so one oversized
-        // chunk can't bypass the cap.
-        if (inputOverflowed) return;
-        const size = inputBuffer.reduce((n, d) => n + d.length, 0);
-        if (size + data.length <= MAX_INPUT_BUFFER) {
-          inputBuffer.push(data);
-        } else {
-          inputOverflowed = true;
-          inputBuffer.length = 0;
-          notifier.note('input during a model-restore exceeded the buffer and was dropped; please re-enter it');
+        // A restoration is in flight (injecting keystrokes OR awaiting transcript
+        // confirmation). Human keystrokes are DROPPED — never buffered or
+        // forwarded (Sol re-review BLOCKER-1/HIGH-1): buffering-then-flushing
+        // could deliver them into a switch dialog that renders after the injector
+        // returned. Signal activity so the injection aborts, and warn once so the
+        // (rare, AFK-window) loss is visible; the user simply re-enters them.
+        driver.onUserActivity();
+        if (!inputDropWarned) {
+          inputDropWarned = true;
+          notifier.note('keystrokes during an automatic model-restore were dropped; please re-enter them');
         }
       } else {
         pty.write(data); // terminal auto-response: pass straight through
       }
       return;
     }
-    inputOverflowed = false;
+    inputDropWarned = false; // next restoration warns afresh
     pty.write(data);
     if (human) driver.onUserActivity();
   };

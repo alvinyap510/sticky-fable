@@ -12,11 +12,16 @@
 //   - clear/resume : the only forward transitions to a new/selected session.
 //   - unknown : bind only if we have nothing yet (conservative).
 //
+// `seen` is the set of session ids we have already bound to at any point. It
+// lets us reject a stale `clear` that would rebind BACKWARD: a genuine `clear`
+// always mints a brand-new session id, so a `clear` whose target we have seen
+// before is a late/duplicate delivery and is ignored (Sol re-review HIGH-4).
+//
 // Returns one of:
 //   { action: 'ignore' }
 //   { action: 'bind' }            // first bind, no prior session to leave
 //   { action: 'switch-bind' }     // leave the current session, then bind
-export function routeSessionStart({ sessionId, transcriptPath, source }, current) {
+export function routeSessionStart({ sessionId, transcriptPath, source }, current, seen = new Set()) {
   const boundNow = current.sessionId != null;
   const matchesCurrent = sessionId === current.sessionId && transcriptPath === current.path;
 
@@ -28,8 +33,19 @@ export function routeSessionStart({ sessionId, transcriptPath, source }, current
     return { action: 'ignore' };
   }
 
-  if (source === 'clear' || source === 'resume') {
+  if (source === 'clear') {
     if (matchesCurrent && current.bound) return { action: 'ignore' };
+    // A real /clear target is always new; a seen id here is a stale delivery.
+    if (seen.has(sessionId)) return { action: 'ignore' };
+    return { action: boundNow ? 'switch-bind' : 'bind' };
+  }
+
+  if (source === 'resume') {
+    if (matchesCurrent && current.bound) return { action: 'ignore' };
+    // A resume targets an EXISTING session the user chose, so its id may well be
+    // one we have seen; we cannot distinguish a legitimate re-resume from a
+    // stale delivery by id alone (documented residual — needs ordered
+    // corroboration). Forward transition to a different session.
     return { action: boundNow ? 'switch-bind' : 'bind' };
   }
 

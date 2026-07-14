@@ -49,12 +49,6 @@ export function createDriver({
   let turnEverCompleted = false;
   let failedForSession = false;
   let injecting = false;
-  // Input arbitration spans the WHOLE restoration, not just the keystroke phase
-  // (Sol re-review BLOCKER-1): from the first injected byte until confirmation
-  // positively resolves. While it is active the owner buffers human input and
-  // never flushes it — so a keystroke can't land in a switch dialog that
-  // renders after the injector returned. `endArbitration(flush)` releases it.
-  let arbitrating = false;
   let abort = null;
   let terminated = false; // child exited: bail out of any in-flight rollback loop
   let confirmDeadline = 0;
@@ -76,9 +70,6 @@ export function createDriver({
     failedForSession = false;
     confirmPhase = null;
     signalAbort();
-    // If we were waiting on confirmation (not mid-injection — the tick's
-    // rollback owns that case), discard any buffered input for the gone session.
-    if (!injecting) endArbitration(false);
   }
 
   function resetToWatching() {
@@ -96,18 +87,6 @@ export function createDriver({
     if (state === States.WATCHING || state === States.MODEL_VERIFIED) return;
     if (state !== States.FAILED) notifier.note?.(`restoration cancelled (${reason})`);
     resetToWatching();
-    // Cancelled while awaiting confirmation (not mid-injection, where the tick's
-    // rollback releases input after proving the screen clean): discard now.
-    if (!injecting) endArbitration(false);
-  }
-
-  // Release input arbitration exactly once. `flush` true delivers the owner's
-  // buffered human input (screen proven clean); false discards it (unresolved /
-  // failed — never flush into an unproven screen).
-  function endArbitration(flush) {
-    if (!arbitrating) return;
-    arbitrating = false;
-    onInjectionEnd(flush);
   }
 
   function fail(reason) {
@@ -118,12 +97,6 @@ export function createDriver({
     signalAbort();
     notifier.restoreFailed?.(target, reason);
     pendingTarget = null;
-    // A failure while AWAITING confirmation (injection already returned) has no
-    // proven-clean screen → discard buffered input. A failure DURING injection
-    // (echo timeout / unresolved) is resolved by the tick's rollback, which
-    // ends arbitration with the actual proven-clean disposition — so don't
-    // pre-empt it here.
-    if (!injecting) endArbitration(false);
   }
 
   function evaluatePending() {
@@ -268,7 +241,7 @@ export function createDriver({
     // The PTY child exited: abort any in-flight injection/rollback immediately
     // so it stops awaiting timers and never writes to the dead PTY (Sol
     // MEDIUM-1). No notification — the run is ending.
-    onChildExit() { terminated = true; signalAbort(); if (!injecting) endArbitration(false); },
+    onChildExit() { terminated = true; signalAbort(); },
 
     onOutput(chunk) {
       detector.feed(chunk);
@@ -313,7 +286,6 @@ export function createDriver({
           state = States.MODEL_VERIFIED;
           notifier.restoreVerified?.(pendingTarget);
           resetToWatching();
-          endArbitration(true); // verified + screen clean → release buffered input
           return;
         }
         const m = assistantModel(evt);
@@ -340,15 +312,12 @@ export function createDriver({
 
       state = States.RESTORING;
       injecting = true;
-      arbitrating = true; // hold human input for the WHOLE restoration
       confirmPhase = 'await-command';
       const target = pendingTarget;
       const gen = sessionGen;
       const tok = { aborted: false };
       abort = tok;
       const progress = {};
-      let resolvedClean = true;
-      let keepArbitrating = false; // true → confirmation (not the injector) releases input
       try {
         const result = await injectModel(
           {
@@ -376,23 +345,19 @@ export function createDriver({
         if (awaitConfirmation) {
           // A stable dialog was confirmed, the prompt returned to a stable clean
           // idle (uncached switch applied), or confirmation is already underway.
-          // Keep arbitrating: buffered human input is released only when the
-          // transcript positively confirms (MODEL_VERIFIED → flush) or the
-          // confirmation window fails (→ discard) — never on the injector's
-          // idle heuristic (Sol re-review BLOCKER-1).
-          keepArbitrating = true;
+          // Input stays blocked (injectionActive is derived from the RESTORING/
+          // COMMAND_ACCEPTED state) until the transcript resolves this.
           if (state === States.RESTORING || state === States.COMMAND_ACCEPTED) {
             confirmDeadline = now() + confirmTimeoutMs;
           }
         } else {
           // ABORTED, ECHO_TIMEOUT, or UNRESOLVED with no confirmation progress:
-          // roll back stranded text/dialog and prove a STABLE clean prompt
-          // before the owner flushes buffered human input. Never treat
+          // roll back any stranded input-line text and Escape a late dialog so
+          // the screen is clean before input flows again. Never treat
           // absence-at-deadline as a clean submission (Sol BLOCKER-1).
           const rb = await rollback(progress, gen);
-          resolvedClean = rb === 'clean';
           if (rb === 'superseded') {
-            // The session changed under us; the new session owns state now.
+            // The session changed / child exited; nothing more to do.
           } else if (result === InjectResult.ECHO_TIMEOUT) {
             fail('prompt echo not observed');
           } else if (result === InjectResult.UNRESOLVED) {
@@ -405,21 +370,21 @@ export function createDriver({
         }
       } catch (err) {
         if (!tok.aborted) fail(`injection error: ${err?.message ?? err}`);
-        resolvedClean = false;
       } finally {
         injecting = false;
         if (abort === tok) abort = null;
-        // If we are awaiting confirmation, arbitration stays live and will be
-        // released there. Otherwise (rollback path) release it now with the
-        // proven-clean disposition. endArbitration is idempotent, so a path that
-        // already resolved (fail / MODEL_VERIFIED during injection) is a no-op.
-        if (!keepArbitrating) endArbitration(resolvedClean);
+        onInjectionEnd(); // signal the owner (honors a deferred Ctrl-Z suspend)
       }
     },
 
-    // Human input is buffered for the WHOLE arbitration window, not just while
-    // keystrokes are being injected (Sol re-review BLOCKER-1).
-    injectionActive() { return arbitrating; },
+    // A restoration is "active" — and the owner must block human input from
+    // reaching the PTY — while we are injecting keystrokes OR still awaiting
+    // transcript confirmation. Derived purely from state so it can never leak
+    // (Sol re-review MEDIUM-1): once the state resolves to WATCHING/FAILED, input
+    // flows again.
+    injectionActive() {
+      return injecting || state === States.RESTORING || state === States.COMMAND_ACCEPTED;
+    },
     get state() { return state; },
     get failedForSession() { return failedForSession; },
     get pendingTarget() { return pendingTarget; },

@@ -116,6 +116,16 @@ test('screen: OSC discard persists across chunks; inner ED2 cannot restore trust
   assert.equal(d.isIdle(), true);
 });
 
+test('screen: an ST terminator split across chunks still ends the OSC discard (Sol re-review LOW-1)', () => {
+  const d = createPromptDetector({ cols: 40, rows: 6 });
+  d.feed('\x1b[2J\x1b[H❯ \r\n⏸ ? for shortcuts');
+  d.feed('\x1b]52;c;' + 'y'.repeat(600) + '\x1b'); // over-bound OSC; chunk ends on a lone ESC
+  assert.equal(d.trusted(), false);
+  d.feed('\\'); // the ST's second half arrives next — must complete the terminator
+  d.feed('\x1b[2J\x1b[H❯ \r\n⏸ ? for shortcuts'); // now a real repaint is honored
+  assert.equal(d.isIdle(), true, 'a chunk-split ST must not strand the discard forever');
+});
+
 test('screen: a resize leaves the grid untrusted until a real full clear (fail-closed)', () => {
   const s = createScreen({ cols: 40, rows: 6 });
   s.feed('\x1b[2J\x1b[H❯ ');

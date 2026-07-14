@@ -90,7 +90,14 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
       // (painting nothing) until the terminator, keeping trust tainted.
       if (discardingOsc) {
         const m = /\x07|\x1b\\/.exec(s.slice(i));
-        if (!m) { esc = ''; return; } // whole remainder is OSC content; drop it
+        if (!m) {
+          // No terminator in what remains. If it ends with a lone ESC, that may
+          // be the first half of a chunk-split ST (ESC \) — keep it so the next
+          // chunk's `\` completes the terminator instead of stranding us in
+          // discard forever (Sol re-review LOW-1). Otherwise drop it all.
+          esc = s.endsWith('\x1b') ? '\x1b' : '';
+          return;
+        }
         i += m.index + (s[i + m.index] === '\x07' ? 1 : 2);
         discardingOsc = false;
         trusted = false; // an OSC that huge means we lost sync; require a real repaint
@@ -135,7 +142,10 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
         if (rest.length < 512) return -1;
         trusted = false;
         discardingOsc = true;
-        return rest.length;
+        // Leave a trailing lone ESC unconsumed — it may be the first half of a
+        // chunk-split ST (ESC \); the discard loop preserves it for the next
+        // chunk (Sol re-review LOW-1).
+        return rest.endsWith('\x1b') ? rest.length - 1 : rest.length;
       }
       return end + (rest[end] === '\x07' ? 1 : 2);
     }

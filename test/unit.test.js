@@ -143,6 +143,15 @@ test('session-router: source-constrained binding cannot rebind backward (Sol re-
   assert.equal(routeSessionStart({ sessionId: B.sessionId, transcriptPath: B.path, source: 'resume' }, boundA).action, 'switch-bind');
   // a duplicate SessionStart for the already-bound session is a no-op.
   assert.equal(routeSessionStart({ sessionId: A.sessionId, transcriptPath: A.path, source: 'clear' }, boundA).action, 'ignore');
+
+  // A stale `clear` for an ALREADY-SEEN session (a real /clear always mints a
+  // new id) must not rebind backward once we have moved on (Sol re-review HIGH-4).
+  const seen = new Set([A.sessionId, B.sessionId]);
+  const boundB = { sessionId: B.sessionId, path: B.path, bound: true };
+  assert.equal(routeSessionStart({ sessionId: A.sessionId, transcriptPath: A.path, source: 'clear' }, boundB, seen).action, 'ignore');
+  // But a genuinely new clear target (unseen) still switches forward.
+  const C = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  assert.equal(routeSessionStart({ sessionId: C, transcriptPath: '/p/C.jsonl', source: 'clear' }, boundB, seen).action, 'switch-bind');
 });
 
 async function waitFor(cond, ms = 2000) {
