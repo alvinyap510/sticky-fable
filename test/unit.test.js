@@ -13,6 +13,7 @@ import { loadConfig, makeRestoreTarget, MODEL_PATTERN } from '../src/config.js';
 import { isEligibleFallback, summarizeFallback, modelCommandOutcome } from '../src/transcript/events.js';
 import { createTailer } from '../src/transcript/tailer.js';
 import { parseVersion, sensorsSupported } from '../src/version.js';
+import { routeSessionStart } from '../src/hooks/session-router.js';
 
 const tty = { platform: 'darwin', stdinIsTTY: true, stdoutIsTTY: true };
 
@@ -121,6 +122,27 @@ test('version: parse + exact-allowlist capability gate with env escape hatch', (
   assert.ok(!sensorsSupported(parseVersion('3.0.0'), {}));
   assert.ok(!sensorsSupported(null, { STICKY_FABLE_ALLOW_UNTESTED: '1' }));
   assert.ok(sensorsSupported(parseVersion('2.2.0'), { STICKY_FABLE_ALLOW_UNTESTED: '1' }));
+});
+
+test('session-router: source-constrained binding cannot rebind backward (Sol re-review HIGH-4)', () => {
+  const A = { sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', path: '/p/A.jsonl' };
+  const B = { sessionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', path: '/p/B.jsonl' };
+  const unbound = { sessionId: null, path: null, bound: false };
+  const boundA = { sessionId: A.sessionId, path: A.path, bound: true };
+
+  // startup binds only while unbound; ignored once bound to a good session.
+  assert.equal(routeSessionStart({ ...A, transcriptPath: A.path, source: 'startup' }, unbound).action, 'bind');
+  assert.equal(routeSessionStart({ ...A, transcriptPath: A.path, source: 'startup' }, boundA).action, 'ignore');
+
+  // compact is NEVER a rebind — same session (in place) or a stale/foreign one.
+  assert.equal(routeSessionStart({ sessionId: A.sessionId, transcriptPath: A.path, source: 'compact' }, boundA).action, 'ignore');
+  assert.equal(routeSessionStart({ sessionId: B.sessionId, transcriptPath: B.path, source: 'compact' }, boundA).action, 'ignore');
+
+  // clear/resume are the only forward transitions.
+  assert.equal(routeSessionStart({ sessionId: B.sessionId, transcriptPath: B.path, source: 'clear' }, boundA).action, 'switch-bind');
+  assert.equal(routeSessionStart({ sessionId: B.sessionId, transcriptPath: B.path, source: 'resume' }, boundA).action, 'switch-bind');
+  // a duplicate SessionStart for the already-bound session is a no-op.
+  assert.equal(routeSessionStart({ sessionId: A.sessionId, transcriptPath: A.path, source: 'clear' }, boundA).action, 'ignore');
 });
 
 async function waitFor(cond, ms = 2000) {

@@ -2,6 +2,7 @@ import { createHookIpc } from './hooks/ipc.js';
 import { writeHookSettings, instrumentationArgs } from './hooks/inject.js';
 import { createTailer } from './transcript/tailer.js';
 import { isEligibleFallback, summarizeFallback } from './transcript/events.js';
+import { routeSessionStart } from './hooks/session-router.js';
 import { spawnMirrored, ACTIVE_ENV } from './spawn-utils.js';
 
 // Sensed interactive run (Stage 1, notify-only): claude runs with inherited
@@ -21,18 +22,14 @@ export async function runSensed(claudePath, argv, { env = process.env, notifier 
     // Runtime diagnostics are deferred to the exit summary so they never
     // corrupt the live TUI (review finding M11).
     onWarn: (m) => notifier.note(m),
-    onSessionStart({ sessionId, transcriptPath, source }) {
-      // Compaction is NOT a rebind: same file, same session — preserve the
-      // tail offset and dedup state (PLAN_FINAL A2, round-3 correction).
-      if (source === 'compact' && sessionId === currentSession && transcriptPath === currentPath) {
-        return;
-      }
-      // Re-bind when session OR path changes (review finding M9), or when
-      // the previous binding never took.
-      if (sessionId === currentSession && transcriptPath === currentPath && tailer?.bound) {
-        return;
-      }
-      bind(sessionId, transcriptPath);
+    onSessionStart(p) {
+      // Same source-constrained routing as the auto path (Sol re-review HIGH-4):
+      // compaction is never a rebind; startup binds only while unbound;
+      // clear/resume are the only forward transitions; a stale/foreign
+      // SessionStart can never rebind backward.
+      const { action } = routeSessionStart(p, { sessionId: currentSession, path: currentPath, bound: !!tailer?.bound });
+      if (action === 'ignore') return;
+      bind(p.sessionId, p.transcriptPath, p.source);
     },
     onSessionEnd() {
       // Keep tailing until the process exits; a SessionEnd for the current
@@ -40,12 +37,15 @@ export async function runSensed(claudePath, argv, { env = process.env, notifier 
     },
   });
 
-  function bind(sessionId, transcriptPath) {
+  function bind(sessionId, transcriptPath, source) {
     tailer?.close();
     currentSession = sessionId;
     currentPath = transcriptPath;
     seenEventUuids.clear();
     tailer = createTailer(transcriptPath, {
+      // Fresh session (startup/clear) → read from the start so a bind-gap
+      // fallback is not missed; a resumed transcript seeks EOF (Sol HIGH-2).
+      readFromStart: source !== 'resume',
       onLine(line) {
         let evt;
         try {
@@ -60,7 +60,7 @@ export async function runSensed(claudePath, argv, { env = process.env, notifier 
         notifier.fallbackDetected(summarizeFallback(evt));
       },
       onRecovery(reason) {
-        notifier.note(`transcript ${reason}; re-synced to end of file`);
+        notifier.note(`transcript ${reason}; possible sensor gap, re-synced`);
       },
       onError() { /* transient; tailer keeps retrying on its poll timer */ },
     });

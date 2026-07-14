@@ -49,7 +49,14 @@ export function createDriver({
   let turnEverCompleted = false;
   let failedForSession = false;
   let injecting = false;
+  // Input arbitration spans the WHOLE restoration, not just the keystroke phase
+  // (Sol re-review BLOCKER-1): from the first injected byte until confirmation
+  // positively resolves. While it is active the owner buffers human input and
+  // never flushes it — so a keystroke can't land in a switch dialog that
+  // renders after the injector returned. `endArbitration(flush)` releases it.
+  let arbitrating = false;
   let abort = null;
+  let terminated = false; // child exited: bail out of any in-flight rollback loop
   let confirmDeadline = 0;
   let confirmPhase = null;
   let currentSession = null;
@@ -69,6 +76,9 @@ export function createDriver({
     failedForSession = false;
     confirmPhase = null;
     signalAbort();
+    // If we were waiting on confirmation (not mid-injection — the tick's
+    // rollback owns that case), discard any buffered input for the gone session.
+    if (!injecting) endArbitration(false);
   }
 
   function resetToWatching() {
@@ -86,6 +96,18 @@ export function createDriver({
     if (state === States.WATCHING || state === States.MODEL_VERIFIED) return;
     if (state !== States.FAILED) notifier.note?.(`restoration cancelled (${reason})`);
     resetToWatching();
+    // Cancelled while awaiting confirmation (not mid-injection, where the tick's
+    // rollback releases input after proving the screen clean): discard now.
+    if (!injecting) endArbitration(false);
+  }
+
+  // Release input arbitration exactly once. `flush` true delivers the owner's
+  // buffered human input (screen proven clean); false discards it (unresolved /
+  // failed — never flush into an unproven screen).
+  function endArbitration(flush) {
+    if (!arbitrating) return;
+    arbitrating = false;
+    onInjectionEnd(flush);
   }
 
   function fail(reason) {
@@ -96,6 +118,12 @@ export function createDriver({
     signalAbort();
     notifier.restoreFailed?.(target, reason);
     pendingTarget = null;
+    // A failure while AWAITING confirmation (injection already returned) has no
+    // proven-clean screen → discard buffered input. A failure DURING injection
+    // (echo timeout / unresolved) is resolved by the tick's rollback, which
+    // ends arbitration with the actual proven-clean disposition — so don't
+    // pre-empt it here.
+    if (!injecting) endArbitration(false);
   }
 
   function evaluatePending() {
@@ -120,19 +148,30 @@ export function createDriver({
   async function rollback(progress, gen) {
     const pollMs = injectOpts.pollMs ?? 50;
     const stableMs = injectOpts.rollbackStableMs ?? 150;
-    const superseded = () => gen !== sessionGen;
+    // Stop immediately if the session changed under us OR the child exited —
+    // there is no live PTY to clean up against (Sol re-review MEDIUM-1).
+    const superseded = () => gen !== sessionGen || terminated;
 
     if (progress.submitted) {
-      // Classify: does a switch dialog appear, or did the switch apply cleanly?
-      // Use the SAME dialog horizon as the injector (Sol BLOCKER-1) so an abort
-      // right after submit cannot finish classifying before the ~4.5s cached
-      // dialog renders — which would strand the dialog and drop user input.
+      // A CR was sent, so a cached switch may show its dialog after ~4.5s. Watch
+      // the FULL shared dialog horizon for one and Escape it — do NOT break out
+      // on a transient idle, or a dialog rendering later would be stranded while
+      // we already declared clean and released input (Sol re-review BLOCKER-1).
+      // A stable idle held for the whole idle floor means the switch settled
+      // with no dialog; only then do we stop watching early.
+      const idleFloor = injectOpts.submitIdleStableMs ?? 500;
       const clsDeadline = now() + (injectOpts.dialogWaitMs ?? DIALOG_WAIT_MS);
       let sawDialog = false;
+      let idleSince = null;
       while (now() < clsDeadline) {
         if (superseded()) return 'superseded';
         if (detector.switchDialogReady() || detector.looksLikeDialog()) { sawDialog = true; break; }
-        if (detector.isIdle()) break; // switch applied; nothing stranded
+        if (detector.isIdle()) {
+          if (idleSince === null) idleSince = now();
+          if (now() - idleSince >= idleFloor) break; // settled, no dialog coming
+        } else {
+          idleSince = null;
+        }
         await delay(pollMs);
       }
       if (sawDialog) {
@@ -220,10 +259,16 @@ export function createDriver({
 
     onSessionSwitch() { resetSessionState(); },
     onSuspend() { cancelPending('child suspended'); },
+    // An unexpected transcript truncation/replacement: we may have missed events
+    // since the last read, so our confirmation/queue view is untrustworthy.
+    // Abort any pending/active restoration rather than acting on a partial view
+    // (Sol re-review HIGH-2). Queue balance is also reset — its running count
+    // can no longer be trusted after a gap.
+    onSensorGap() { queueBalance = 0; cancelPending('transcript gap'); },
     // The PTY child exited: abort any in-flight injection/rollback immediately
     // so it stops awaiting timers and never writes to the dead PTY (Sol
     // MEDIUM-1). No notification — the run is ending.
-    onChildExit() { signalAbort(); },
+    onChildExit() { terminated = true; signalAbort(); if (!injecting) endArbitration(false); },
 
     onOutput(chunk) {
       detector.feed(chunk);
@@ -268,6 +313,7 @@ export function createDriver({
           state = States.MODEL_VERIFIED;
           notifier.restoreVerified?.(pendingTarget);
           resetToWatching();
+          endArbitration(true); // verified + screen clean → release buffered input
           return;
         }
         const m = assistantModel(evt);
@@ -294,6 +340,7 @@ export function createDriver({
 
       state = States.RESTORING;
       injecting = true;
+      arbitrating = true; // hold human input for the WHOLE restoration
       confirmPhase = 'await-command';
       const target = pendingTarget;
       const gen = sessionGen;
@@ -301,6 +348,7 @@ export function createDriver({
       abort = tok;
       const progress = {};
       let resolvedClean = true;
+      let keepArbitrating = false; // true → confirmation (not the injector) releases input
       try {
         const result = await injectModel(
           {
@@ -328,6 +376,11 @@ export function createDriver({
         if (awaitConfirmation) {
           // A stable dialog was confirmed, the prompt returned to a stable clean
           // idle (uncached switch applied), or confirmation is already underway.
+          // Keep arbitrating: buffered human input is released only when the
+          // transcript positively confirms (MODEL_VERIFIED → flush) or the
+          // confirmation window fails (→ discard) — never on the injector's
+          // idle heuristic (Sol re-review BLOCKER-1).
+          keepArbitrating = true;
           if (state === States.RESTORING || state === States.COMMAND_ACCEPTED) {
             confirmDeadline = now() + confirmTimeoutMs;
           }
@@ -356,11 +409,17 @@ export function createDriver({
       } finally {
         injecting = false;
         if (abort === tok) abort = null;
-        onInjectionEnd(resolvedClean);
+        // If we are awaiting confirmation, arbitration stays live and will be
+        // released there. Otherwise (rollback path) release it now with the
+        // proven-clean disposition. endArbitration is idempotent, so a path that
+        // already resolved (fail / MODEL_VERIFIED during injection) is a no-op.
+        if (!keepArbitrating) endArbitration(resolvedClean);
       }
     },
 
-    injectionActive() { return injecting; },
+    // Human input is buffered for the WHOLE arbitration window, not just while
+    // keystrokes are being injected (Sol re-review BLOCKER-1).
+    injectionActive() { return arbitrating; },
     get state() { return state; },
     get failedForSession() { return failedForSession; },
     get pendingTarget() { return pendingTarget; },

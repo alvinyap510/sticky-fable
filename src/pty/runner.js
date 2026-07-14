@@ -3,6 +3,7 @@ import { createHookIpc } from '../hooks/ipc.js';
 import { writeHookSettings, instrumentationArgs } from '../hooks/inject.js';
 import { createTailer } from '../transcript/tailer.js';
 import { isEligibleFallback, summarizeFallback } from '../transcript/events.js';
+import { routeSessionStart } from '../hooks/session-router.js';
 import { ACTIVE_ENV } from '../spawn-utils.js';
 import { loadPtyBackend, createPtyTransport } from './transport.js';
 import { createPromptDetector } from './prompt-detector.js';
@@ -59,6 +60,7 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
   // transaction is honored only now, after rollback, so we never suspend with a
   // half-injected line on screen (review round-4 B1).
   function resolveBufferedInput(resolvedClean) {
+    inputOverflowed = false; // reset the latch at each transaction boundary
     if (childExited) { inputBuffer.length = 0; return; } // nothing to flush into
     if (resolvedClean) {
       while (inputBuffer.length) pty.write(inputBuffer.shift());
@@ -69,13 +71,18 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     if (pendingSuspend) { pendingSuspend = false; suspendSelf(); }
   }
 
-  function bind(sessionId, transcriptPath) {
+  function bind(sessionId, transcriptPath, source) {
     try { tailer?.close(); } catch { /* ignore */ }
     currentSession = sessionId;
     currentPath = transcriptPath;
     seenEventUuids.clear();
     driver.onBind(sessionId);
     tailer = createTailer(transcriptPath, {
+      // Source-driven baseline (Sol re-review HIGH-2): a fresh session
+      // (startup/clear/unknown) is read from the START so a bind-gap fallback
+      // is never missed; a `resume` to a prior transcript seeks EOF so its
+      // history never replays.
+      readFromStart: source !== 'resume',
       onLine(line) {
         let evt; try { evt = JSON.parse(line); } catch { return; }
         driver.onTranscriptEvent(evt);
@@ -85,27 +92,29 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
         notifier.fallbackDetected(summary);
         driver.onFallback(summary);
       },
-      onRecovery: (r) => notifier.note(`transcript ${r}; re-synced`),
+      // An UNEXPECTED replacement/truncation mid-session means we may have
+      // missed events since the last read: treat it as a sensor gap — warn and
+      // abort any pending restoration rather than silently continuing auto (Sol
+      // re-review HIGH-2).
+      onRecovery: (r) => { notifier.note(`transcript ${r}; possible sensor gap, re-synced`); driver.onSensorGap?.(); },
       onError: () => {},
     });
   }
 
   const ipc = createHookIpc({
     onWarn: (m) => notifier.note(m),
-    onSessionStart({ sessionId, transcriptPath, source }) {
-      if (source === 'compact' && sessionId === currentSession && transcriptPath === currentPath) return;
-      const switching = currentSession && (sessionId !== currentSession || transcriptPath !== currentPath);
-      if (switching) driver.onSessionSwitch();
-      if (sessionId === currentSession && transcriptPath === currentPath && tailer?.bound) return;
-      bind(sessionId, transcriptPath);
+    onSessionStart(p) {
+      const { action } = routeSessionStart(p, { sessionId: currentSession, path: currentPath, bound: !!tailer?.bound });
+      if (action === 'ignore') return;
+      if (action === 'switch-bind') driver.onSessionSwitch();
+      bind(p.sessionId, p.transcriptPath, p.source);
     },
     onEvent({ name, sessionId }) {
-      // Correlate every lifecycle hook to the CURRENTLY bound session (Sol
-      // HIGH-4). SessionStart establishes/rebinds the session and is handled
-      // above; a delayed Stop/UserPromptSubmit/Notification/PreCompact carrying
-      // a different (or missing) session id — e.g. a straggler from a session we
-      // just switched away from — must not mutate the new session's driver.
-      if (currentSession != null && sessionId != null && sessionId !== currentSession) return;
+      // Correlate every lifecycle hook to the bound session (Sol re-review
+      // HIGH-4): reject it unless we are bound AND it carries this exact session
+      // id. A missing id, or a straggler from a session we switched away from,
+      // must never mutate the current driver.
+      if (currentSession == null || sessionId == null || sessionId !== currentSession) return;
       if (name === 'Stop') driver.onTurnComplete();
       else if (name === 'UserPromptSubmit') { driver.onTurnStart(); driver.onUserActivity(); }
       else if (name === 'Notification') driver.setDialogOpen(true);
@@ -151,15 +160,16 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
     if (driver.injectionActive()) {
       if (human) {
         driver.onUserActivity(); // aborts the in-flight injection + cancels
-        // Buffer for delivery once the transaction resolves cleanly. Account for
-        // THIS chunk's size (Sol MEDIUM-2) so a single oversized chunk can't
-        // bypass the cap, and on overflow drop the WHOLE buffered transaction
-        // (never flush a truncated paste, which could strand claude in paste
-        // mode) with one warning, rather than silently dropping later chunks.
+        // Once this transaction's buffer has overflowed, DROP every further
+        // human chunk (Sol re-review MEDIUM-2): re-buffering a later small chunk
+        // would flush a suffix of an oversized paste and re-create the
+        // truncated-paste hazard. Account for THIS chunk's size so one oversized
+        // chunk can't bypass the cap.
+        if (inputOverflowed) return;
         const size = inputBuffer.reduce((n, d) => n + d.length, 0);
         if (size + data.length <= MAX_INPUT_BUFFER) {
           inputBuffer.push(data);
-        } else if (!inputOverflowed) {
+        } else {
           inputOverflowed = true;
           inputBuffer.length = 0;
           notifier.note('input during a model-restore exceeded the buffer and was dropped; please re-enter it');

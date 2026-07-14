@@ -97,28 +97,39 @@ test('screen: an oversized unterminated OSC taints trust, not fail-open (Sol HIG
   assert.equal(d.isIdle(), false);
 });
 
-test('screen: trust is restored after a resize at the synchronized-update boundary (Sol LOW-1)', () => {
+test('screen: OSC discard persists across chunks; inner ED2 cannot restore trust (Sol re-review HIGH-3)', () => {
+  const d = createPromptDetector({ cols: 40, rows: 6 });
+  d.feed('\x1b[2J\x1b[H❯ \r\n⏸ ? for shortcuts');
+  assert.equal(d.isIdle(), true);
+  // An oversized OSC begins but its terminator is in a LATER chunk. The bytes
+  // in between — even an embedded ED2 + a fake idle prompt — must be swallowed
+  // as OSC content and must NOT restore trust.
+  d.feed('\x1b]8;;http://evil/' + 'x'.repeat(600));
+  assert.equal(d.trusted(), false);
+  d.feed('\x1b[2J\x1b[H❯ \r\n⏸ ? for shortcuts'); // still inside the OSC — invisible
+  assert.equal(d.trusted(), false, 'ED2 inside the unterminated OSC must not restore trust');
+  assert.equal(d.isIdle(), false);
+  // Only the real terminator ends the OSC; trust stays tainted until a fresh repaint.
+  d.feed('\x07');
+  assert.equal(d.trusted(), false);
+  d.feed('\x1b[2J\x1b[H❯ \r\n⏸ ? for shortcuts'); // a genuine repaint after the OSC
+  assert.equal(d.isIdle(), true);
+});
+
+test('screen: a resize leaves the grid untrusted until a real full clear (fail-closed)', () => {
   const s = createScreen({ cols: 40, rows: 6 });
   s.feed('\x1b[2J\x1b[H❯ ');
   assert.equal(s.trusted, true);
   s.resize(50, 8); // resize blanks the grid and drops trust
   assert.equal(s.trusted, false);
-  // A cursor-addressed repaint alone does NOT restore trust...
+  // A cursor-addressed repaint alone does NOT restore trust (no fail-open)...
   s.feed('\x1b[1;1H❯ \x1b[2;1H⏸ ? for shortcuts');
   assert.equal(s.trusted, false);
-  // ...but the end of a synchronized-update frame (a guaranteed-complete frame)
-  // after a resize does.
-  s.feed('\x1b[?2026h\x1b[1;1H❯ \x1b[2;1H⏸ ? for shortcuts\x1b[?2026l');
-  assert.equal(s.trusted, true);
-});
-
-test('screen: a spurious ?2026l without a prior resize does NOT restore trust', () => {
-  const s = createScreen({ cols: 40, rows: 6 });
+  s.feed('\x1b[?2026h...\x1b[?2026l'); // nor does a bare synchronized-update frame
+  assert.equal(s.trusted, false);
+  // ...only an authoritative full clear does.
   s.feed('\x1b[2J\x1b[H❯ ');
-  s.feed('\x1b[5S'); // scroll up: unhandled, genuine desync -> taint
-  assert.equal(s.trusted, false);
-  s.feed('\x1b[?2026l'); // no resize armed this; must stay untrusted
-  assert.equal(s.trusted, false);
+  assert.equal(s.trusted, true);
 });
 
 test('screen: entering the alternate screen taints trust until it is left', () => {

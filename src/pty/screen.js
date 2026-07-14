@@ -20,13 +20,14 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
   let savedCr = 0, savedCc = 0; // DECSC/DECRC cursor save-restore
   let epoch = 0; // increments on erase-display / screen churn — monotonic
   let trusted = true; // false after an op that could desync the model
-  // Set true when a resize blanked the grid; the NEXT complete synchronized-update
-  // frame (`?2026l`) re-establishes a trust baseline (Sol LOW-1). Only a resize
-  // arms this — a genuine desync (unhandled cursor op) never does, so desync
-  // protection is unchanged.
-  let resizePending = false;
   const decoder = new StringDecoder('utf8');
   let esc = ''; // pending partial escape sequence across chunks
+  // True once we gave up parsing an over-bound unterminated OSC: every
+  // subsequent byte is still invisible OSC content and must be discarded (never
+  // painted) until the real terminator (BEL | ST) arrives — and trust stays
+  // tainted, with NO sequence inside the OSC (ED2, alt-screen, resize) allowed
+  // to restore it (Sol re-review HIGH-3).
+  let discardingOsc = false;
 
   // Final bytes that neither move the cursor nor change cell contents, so an
   // unhandled one is a genuine no-op and must NOT taint trust: SGR (m), device
@@ -85,6 +86,16 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
     esc = '';
     let i = 0;
     while (i < s.length) {
+      // Still swallowing an over-bound OSC from a prior chunk: consume bytes
+      // (painting nothing) until the terminator, keeping trust tainted.
+      if (discardingOsc) {
+        const m = /\x07|\x1b\\/.exec(s.slice(i));
+        if (!m) { esc = ''; return; } // whole remainder is OSC content; drop it
+        i += m.index + (s[i + m.index] === '\x07' ? 1 : 2);
+        discardingOsc = false;
+        trusted = false; // an OSC that huge means we lost sync; require a real repaint
+        continue;
+      }
       const c = s[i];
       if (c === '\x1b') {
         const consumed = handleEscape(s, i);
@@ -117,11 +128,13 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
       if (end === -1) {
         // Terminator not in this chunk. Keep deferring while plausibly
         // mid-sequence; but once the unterminated OSC exceeds the bound we give
-        // up and discard it — and MUST taint, because the following chunk's
-        // bytes are really still invisible OSC content that we would otherwise
-        // paint into the grid and could fake an idle prompt (Sol HIGH-3).
+        // up. We MUST taint (the following bytes are still invisible OSC
+        // content) AND enter a persistent discard state so those bytes across
+        // later chunks are swallowed, not painted, until the real terminator —
+        // and nothing inside the OSC can restore trust (Sol re-review HIGH-3).
         if (rest.length < 512) return -1;
         trusted = false;
+        discardingOsc = true;
         return rest.length;
       }
       return end + (rest[end] === '\x07' ? 1 : 2);
@@ -187,14 +200,6 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
         if (ALT_SCREEN.has(p)) {
           if (final === 'h') { epoch++; trusted = false; }
           else { grid = blank(height, width); cr = 0; cc = 0; epoch++; trusted = true; }
-        } else if (p === '?2026' && final === 'l' && resizePending) {
-          // End of a synchronized-update frame after a resize: the frame is
-          // complete and atomic, so the reconstructed grid is a valid baseline
-          // again. (Restoring only at this boundary avoids trusting a partial
-          // repaint.) A resize with no synchronized update simply stays
-          // untrusted until the next ED2/clear — a safe degradation.
-          resizePending = false;
-          trusted = true;
         } else if (!SAFE_MODES.has(p)) {
           trusted = false;
         }
@@ -217,7 +222,12 @@ export function createScreen({ cols = 80, rows = 24 } = {}) {
 
   return {
     feed,
-    resize(c, r) { width = Math.max(20, c); height = Math.max(4, r); grid = blank(height, width); cr = 0; cc = 0; trusted = false; resizePending = true; epoch++; },
+    // A resize invalidates the reconstructed grid: blank it and drop trust.
+    // Trust is restored only by a subsequent authoritative full clear (ED2) —
+    // e.g. claude's post-resize repaint if it clears, or a /clear/compact —
+    // never by a mere frame boundary (that would be fail-open, Sol re-review).
+    // Until then auto simply does not inject: a safe, fail-closed degradation.
+    resize(c, r) { width = Math.max(20, c); height = Math.max(4, r); grid = blank(height, width); cr = 0; cc = 0; trusted = false; epoch++; },
     lines,
     get epoch() { return epoch; },
     get trusted() { return trusted; },

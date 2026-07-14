@@ -448,6 +448,68 @@ test('driver: abort rolls back stranded /model text with Ctrl-U before clean', a
   assert.equal(h.driver.state, 'WATCHING');
 });
 
+test('driver: input arbitration is HELD through confirmation, released on verify (Sol re-review BLOCKER-1)', async () => {
+  const h = makeHarness();
+  const ends = [];
+  // Re-run the standard harness but capture onInjectionEnd via a fresh driver.
+  const clk = fakeClock();
+  const writes = [];
+  const detState = { idle: true, empty: true, echo: false, dialog: false, epoch: 0 };
+  const detector = {
+    feed() {}, isIdle: () => detState.idle && detState.empty, isBusy: () => false,
+    sawEcho: () => detState.echo, switchDialogReady: () => detState.dialog,
+    looksLikeDialog: () => detState.dialog, epoch: () => detState.epoch,
+  };
+  const driver = createDriver({
+    now: clk.now, delay: clk.delay,
+    write: (s) => { writes.push(s); if (s.startsWith('/model')) detState.echo = true; },
+    detector, notifier: { fallbackDetected() {}, note() {}, restoreVerified() {}, restoreFailed() {} },
+    restoreTarget: makeRestoreTarget(null), onInjectionEnd: (flush) => ends.push(flush),
+    quiesceMs: 100, injectOpts: { echoTimeoutMs: 500, dialogWaitMs: 400, dialogStableMs: 20, submitIdleStableMs: 40, pollMs: 20 },
+  });
+  driver.onBind(SESSION);
+  driver.onFallback({ originalModel: 'claude-fable-5' });
+  driver.onTurnComplete();
+  clk.delay(200);
+  await driver.tick(); // injects, returns SUBMITTED (idle) — but arbitration must NOT release yet
+  assert.equal(driver.state, 'RESTORING');
+  assert.equal(driver.injectionActive(), true, 'arbitration held while awaiting confirmation');
+  assert.deepEqual(ends, [], 'input must not be released on the injector idle heuristic');
+  // Confirmation arrives → release with flush.
+  for (const e of modelCommandEvents('claude-fable-5', { ok: true, sessionId: SESSION })) driver.onTranscriptEvent(e);
+  assert.equal(driver.state, 'WATCHING');
+  assert.deepEqual(ends, [true], 'verified → release + flush');
+  assert.equal(driver.injectionActive(), false);
+});
+
+test('driver: arbitration DISCARDs buffered input on confirmation timeout (Sol re-review BLOCKER-1)', async () => {
+  const clk = fakeClock();
+  const detState = { idle: true, empty: true, echo: false, dialog: false, epoch: 0 };
+  const detector = {
+    feed() {}, isIdle: () => detState.idle && detState.empty, isBusy: () => false,
+    sawEcho: () => detState.echo, switchDialogReady: () => false,
+    looksLikeDialog: () => false, epoch: () => detState.epoch,
+  };
+  const ends = [];
+  const driver = createDriver({
+    now: clk.now, delay: clk.delay,
+    write: (s) => { if (s.startsWith('/model')) detState.echo = true; },
+    detector, notifier: { fallbackDetected() {}, note() {}, restoreVerified() {}, restoreFailed() {} },
+    restoreTarget: makeRestoreTarget(null), onInjectionEnd: (flush) => ends.push(flush),
+    quiesceMs: 100, injectOpts: { echoTimeoutMs: 500, dialogWaitMs: 400, dialogStableMs: 20, submitIdleStableMs: 40, pollMs: 20 },
+  });
+  driver.onBind(SESSION);
+  driver.onFallback({ originalModel: 'claude-fable-5' });
+  driver.onTurnComplete();
+  clk.delay(200);
+  await driver.tick(); // SUBMITTED, awaiting confirmation
+  assert.deepEqual(ends, []);
+  clk.delay(16000);
+  await driver.tick(); // confirmation window elapses → FAILED
+  assert.equal(driver.state, 'FAILED');
+  assert.deepEqual(ends, [false], 'timeout → release + discard (never flush into an unproven screen)');
+});
+
 test('driver: buffered human input is flushed only when the screen is proven clean', async () => {
   // Exercised through the runner-shaped onInjectionEnd contract: resolvedClean
   // true => flush; false => discard. Here we assert the driver reports clean

@@ -20,6 +20,11 @@ export function createTailer(filePath, {
   onLine,
   onRecovery = () => {},
   onError = () => {},
+  // When the caller knows this is a fresh session (SessionStart source
+  // startup/clear), read the first bind from offset 0 so a bind-gap fallback is
+  // not missed. Default preserves the prior behavior (infer from whether the
+  // file existed when watching began).
+  readFromStart = null,
   pollMs = 500,
   setInterval: setIntervalFn = setInterval,
   clearInterval: clearIntervalFn = clearInterval,
@@ -88,11 +93,13 @@ export function createTailer(filePath, {
       return false;
     }
     ino = st.ino;
-    // First bind to a genuinely-new file → read from the start (no history to
-    // skip, and the bind-gap fallback must not be lost). Every other case —
-    // a pre-existing transcript, or a truncation/replacement recovery — seeks
-    // EOF so nothing already-written replays.
-    offset = (!firstBindDone && !existedAtStart) ? 0 : st.size;
+    // First bind reads from the START only for a fresh session file that did NOT
+    // already exist when we began watching — so a bind-gap fallback is caught
+    // without replaying content that predates the session. A `resume` (explicit
+    // readFromStart === false) always seeks EOF, even for an absent-then-created
+    // file. Every recovery (truncation/replacement) also seeks EOF.
+    const startFromZero = readFromStart === false ? false : !existedAtStart;
+    offset = (!firstBindDone && startFromZero) ? 0 : st.size;
     firstBindDone = true;
     decoder = new StringDecoder('utf8');
     attachWatcher();
