@@ -44,13 +44,17 @@ test('isNestedClaudeCode: detects a nested Claude Code environment, not a plain 
   assert.equal(isNestedClaudeCode({ CLAUDECODE: '1' }), true);
   assert.equal(isNestedClaudeCode({ CLAUDE_CODE_ENTRYPOINT: 'cli' }), true);
   assert.equal(isNestedClaudeCode({ CLAUDE_CODE_SESSION_ID: 'abc' }), true);
-  // Full observed marker set, consistent present-and-non-empty semantics (Sol MEDIUM-3).
   assert.equal(isNestedClaudeCode({ CLAUDE_CODE_CHILD_SESSION: '1' }), true);
   assert.equal(isNestedClaudeCode({ CLAUDE_CODE_BRIDGE_SESSION_ID: 'x' }), true);
-  assert.equal(isNestedClaudeCode({ CLAUDE_CODE_SSE_PORT: '8080' }), true);
+  // CLAUDE_CODE_SSE_PORT is the IDE-integration port, exported into ORDINARY
+  // terminals by shell integration — NOT a nested session (empirically a fresh
+  // claude there writes a transcript). Must NOT trip the guard.
+  assert.equal(isNestedClaudeCode({ CLAUDE_CODE_SSE_PORT: '41520' }), false);
   // An empty-string marker is treated as unset, not nested.
   assert.equal(isNestedClaudeCode({ CLAUDE_CODE_ENTRYPOINT: '' }), false);
   assert.equal(isNestedClaudeCode({ CLAUDECODE: '' }), false);
+  // Explicit override forces watching even when a marker is present.
+  assert.equal(isNestedClaudeCode({ CLAUDECODE: '1', STICKY_FABLE_FORCE_WATCH: '1' }), false);
 });
 
 test('shellQuote: survives hostile paths through a real POSIX shell', () => {

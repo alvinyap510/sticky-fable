@@ -7,20 +7,27 @@ import { runSensed } from './sensed.js';
 import { runPty } from './pty/runner.js';
 import { spawnMirrored, ACTIVE_ENV } from './spawn-utils.js';
 
-// A nested Claude Code environment is signalled by the markers Claude Code
-// exports to its subprocesses. A normal user terminal (Terminal.app, iTerm,
-// tmux, ssh, CI) carries none of these. Presence-with-a-non-empty-value is the
-// uniform test — an empty string is treated as unset (Sol MEDIUM-3). The full
-// observed marker set is checked, not a subset.
+// A nested Claude Code run (where the child claude writes no persisted
+// transcript) is signalled by the markers Claude Code exports to the
+// subprocesses it spawns. Presence-with-a-non-empty-value is the uniform test —
+// an empty string is treated as unset.
+//
+// DELIBERATELY EXCLUDED: `CLAUDE_CODE_SSE_PORT`. That is the editor/IDE
+// integration port, exported into ORDINARY interactive terminals by Claude
+// Code's shell integration — a fresh `claude` there writes a transcript
+// normally (empirically verified). Treating it as "nested" was a false positive
+// that blocked watching in legitimate IDE terminals.
 const NESTED_MARKERS = [
   'CLAUDECODE',
   'CLAUDE_CODE_ENTRYPOINT',
   'CLAUDE_CODE_SESSION_ID',
   'CLAUDE_CODE_CHILD_SESSION',
   'CLAUDE_CODE_BRIDGE_SESSION_ID',
-  'CLAUDE_CODE_SSE_PORT',
 ];
 export function isNestedClaudeCode(env = process.env) {
+  // Explicit override: the user asserts this is a real, transcript-writing
+  // session (escape hatch for any future false positive).
+  if (env.STICKY_FABLE_FORCE_WATCH === '1') return false;
   return NESTED_MARKERS.some((k) => typeof env[k] === 'string' && env[k] !== '');
 }
 
@@ -56,8 +63,9 @@ export async function main(argv, env = process.env) {
   // exited above, so this only warns when we WOULD have tried to sense.)
   if (isNestedClaudeCode(env)) {
     notifier.warn(
-      'running inside another Claude Code session; the child writes no persisted ' +
-      'transcript, so fallback detection is unavailable. Running unwatched.',
+      'looks like a nested Claude Code session; the child would write no persisted ' +
+      'transcript, so fallback detection is unavailable. Running unwatched. ' +
+      'If this is actually a normal terminal, set STICKY_FABLE_FORCE_WATCH=1 to watch anyway.',
     );
     return spawnMirrored(claudePath, argv, { ...env, [ACTIVE_ENV]: '1' });
   }
