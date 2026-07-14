@@ -55,6 +55,13 @@ export function createDriver({
   let confirmPhase = null;
   let currentSession = null;
   let sessionGen = 0; // bumped on every session switch; binds a rollback to its session
+  // The live restoration's injector progress ({typed, submitted}); lets a
+  // termination decide whether a CR was already sent and a late dialog might
+  // still appear (→ CLEANUP) vs. nothing to clean (Sol re-review BLOCKER-1).
+  let activeProgress = null;
+  let cleanupOutcome = null; // 'watching' | 'failed' — where CLEANUP settles
+  let cleaning = false; // guards the async cleanup pass against re-entry
+  let deferredFallbackTarget = null; // a fallback that arrived mid-CLEANUP
 
   function touch() { lastActivity = now(); }
 
@@ -69,6 +76,9 @@ export function createDriver({
     turnEverCompleted = false;
     failedForSession = false;
     confirmPhase = null;
+    activeProgress = null;
+    cleanupOutcome = null;
+    deferredFallbackTarget = null;
     signalAbort();
   }
 
@@ -76,6 +86,8 @@ export function createDriver({
     state = States.WATCHING;
     pendingTarget = null;
     confirmPhase = null;
+    activeProgress = null;
+    cleanupOutcome = null;
     signalAbort();
   }
 
@@ -83,20 +95,43 @@ export function createDriver({
     if (abort) abort.aborted = true;
   }
 
+  // A restoration that already SUBMITTED a `/model` (CR sent) and is now only
+  // awaiting confirmation must not unblock input on termination without first
+  // proving the screen clean — a cached-switch dialog can still be rendering.
+  // Such terminations route through CLEANUP; everything else settles directly.
+  function submittedAwaiting() {
+    return !injecting && !!activeProgress?.submitted &&
+      (state === States.RESTORING || state === States.COMMAND_ACCEPTED);
+  }
+
   function cancelPending(reason) {
-    if (state === States.WATCHING || state === States.MODEL_VERIFIED) return;
+    if (state === States.WATCHING || state === States.MODEL_VERIFIED || state === States.CLEANUP) return;
     if (state !== States.FAILED) notifier.note?.(`restoration cancelled (${reason})`);
+    if (submittedAwaiting()) {
+      state = States.CLEANUP;
+      cleanupOutcome = 'watching';
+      confirmPhase = null;
+      pendingTarget = null;
+      return;
+    }
     resetToWatching();
   }
 
   function fail(reason) {
     const target = pendingTarget;
     failedForSession = true;
-    state = States.FAILED;
     confirmPhase = null;
-    signalAbort();
-    notifier.restoreFailed?.(target, reason);
     pendingTarget = null;
+    notifier.restoreFailed?.(target, reason);
+    if (submittedAwaiting()) {
+      // Defer the terminal FAILED until CLEANUP has dismissed any late dialog.
+      state = States.CLEANUP;
+      cleanupOutcome = 'failed';
+      return;
+    }
+    state = States.FAILED;
+    activeProgress = null;
+    signalAbort();
   }
 
   function evaluatePending() {
@@ -183,6 +218,9 @@ export function createDriver({
         notifier.note?.('fallback detected; auto-restore disabled for this session');
         return;
       }
+      // A fallback arriving mid-CLEANUP is held until cleanup finishes, then
+      // re-armed — never interrupts an in-progress screen cleanup.
+      if (state === States.CLEANUP) { deferredFallbackTarget = target; return; }
       if (state === States.RESTORING || state === States.COMMAND_ACCEPTED) signalAbort();
       pendingTarget = target;
       if (state !== States.FALLBACK_PENDING) state = States.FALLBACK_PENDING;
@@ -289,8 +327,46 @@ export function createDriver({
     },
 
     async tick() {
-      if (injecting) return;
+      if (injecting || cleaning) return;
       refreshDialogState();
+
+      // CLEANUP: a submitted restoration ended without a positive verify. Prove
+      // the screen clean — dismissing any late switch dialog across the full
+      // horizon — BEFORE settling and unblocking input (Sol re-review BLOCKER-1).
+      if (state === States.CLEANUP) {
+        cleaning = true;
+        const gen = sessionGen;
+        try {
+          await rollback({ submitted: true }, gen);
+        } catch { /* best effort; settle regardless */ } finally {
+          cleaning = false;
+          // If the session moved on / child exited during cleanup, the switch or
+          // exit path already owns the state — don't clobber it.
+          if (gen === sessionGen && !terminated) {
+            const outcome = cleanupOutcome;
+            cleanupOutcome = null;
+            activeProgress = null;
+            confirmPhase = null;
+            if (outcome === 'failed') {
+              state = States.FAILED;
+            } else {
+              state = States.WATCHING;
+              pendingTarget = null;
+            }
+            // Re-arm a fallback that arrived during cleanup (unless we latched
+            // FAILED → notify-only for the session).
+            const deferred = deferredFallbackTarget;
+            deferredFallbackTarget = null;
+            if (deferred && !failedForSession) {
+              pendingTarget = deferred;
+              state = States.FALLBACK_PENDING;
+              evaluatePending();
+            }
+          }
+          onInjectionEnd(); // honor a deferred Ctrl-Z suspend
+        }
+        return;
+      }
 
       if ((state === States.RESTORING || state === States.COMMAND_ACCEPTED) &&
           now() >= confirmDeadline) {
@@ -312,6 +388,7 @@ export function createDriver({
       const tok = { aborted: false };
       abort = tok;
       const progress = {};
+      activeProgress = progress; // exposes {typed, submitted} to a later termination
       try {
         const result = await injectModel(
           {
@@ -374,12 +451,15 @@ export function createDriver({
     },
 
     // A restoration is "active" — and the owner must block human input from
-    // reaching the PTY — while we are injecting keystrokes OR still awaiting
-    // transcript confirmation. Derived purely from state so it can never leak
-    // (Sol re-review MEDIUM-1): once the state resolves to WATCHING/FAILED, input
-    // flows again.
+    // reaching the PTY — while we are injecting keystrokes, awaiting transcript
+    // confirmation, OR cleaning up (dismissing a late dialog). Derived purely
+    // from state so it can never leak (Sol re-review MEDIUM-1): once the state
+    // resolves to WATCHING/FAILED, input flows again.
     injectionActive() {
-      return injecting || state === States.RESTORING || state === States.COMMAND_ACCEPTED;
+      return injecting ||
+        state === States.RESTORING ||
+        state === States.COMMAND_ACCEPTED ||
+        state === States.CLEANUP;
     },
     get state() { return state; },
     get failedForSession() { return failedForSession; },

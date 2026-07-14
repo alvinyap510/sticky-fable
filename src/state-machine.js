@@ -9,6 +9,12 @@ export const States = Object.freeze({
   CLEAN_PROMPT_READY: 'CLEAN_PROMPT_READY',
   RESTORING: 'RESTORING',
   COMMAND_ACCEPTED: 'COMMAND_ACCEPTED',
+  // A submitted restoration ended WITHOUT a positive MODEL_VERIFIED (timeout,
+  // rejection, cancel, sensor gap). Input stays blocked here while we dismiss
+  // any late switch dialog and prove a stable clean prompt, so the actuator can
+  // never leave a modal open with input flowing (Sol re-review BLOCKER-1). Only
+  // then does it settle to WATCHING (cancelled) or FAILED.
+  CLEANUP: 'CLEANUP',
   MODEL_VERIFIED: 'MODEL_VERIFIED',
   FAILED: 'FAILED',
 });
@@ -21,8 +27,10 @@ export const Transitions = Object.freeze({
   [States.FALLBACK_PENDING]: [States.TURN_COMPLETE, States.FAILED],
   [States.TURN_COMPLETE]: [States.CLEAN_PROMPT_READY, States.FALLBACK_PENDING],
   [States.CLEAN_PROMPT_READY]: [States.RESTORING, States.FALLBACK_PENDING],
-  [States.RESTORING]: [States.COMMAND_ACCEPTED, States.FAILED],
-  [States.COMMAND_ACCEPTED]: [States.MODEL_VERIFIED, States.FAILED],
+  [States.RESTORING]: [States.COMMAND_ACCEPTED, States.CLEANUP, States.FAILED],
+  [States.COMMAND_ACCEPTED]: [States.MODEL_VERIFIED, States.CLEANUP, States.FAILED],
+  // Cleanup proves the screen clean, then settles to the intended outcome.
+  [States.CLEANUP]: [States.WATCHING, States.FAILED],
   [States.MODEL_VERIFIED]: [States.WATCHING],
   // After FAILED: notify-only for the session remainder (no injection loops).
   [States.FAILED]: [],

@@ -186,7 +186,11 @@ function makeHarness({ autoEcho = true } = {}) {
   };
   const driver = createDriver({
     now: clk.now, delay: clk.delay,
-    write: (s) => { writes.push(s); if (autoEcho && s.startsWith('/model')) detState.echo = true; },
+    write: (s) => {
+      writes.push(s);
+      if (autoEcho && s.startsWith('/model')) detState.echo = true;
+      if (s === '\x1b') detState.dialog = false; // Escape dismisses a switch dialog
+    },
     detector, notifier, restoreTarget: makeRestoreTarget(null),
     quiesceMs: 100, injectOpts: { echoTimeoutMs: 500, dialogWaitMs: 400, dialogStableMs: 20, submitIdleStableMs: 40, pollMs: 20 },
   });
@@ -302,6 +306,9 @@ test('driver: a wrong-model assistant event BEFORE stdout => FAILED + notify-onl
   h.driver.onTranscriptEvent(cmd);
   assert.equal(h.driver.state, 'COMMAND_ACCEPTED');
   h.driver.onTranscriptEvent(assistantEvent('claude-opus-4-8'));
+  // A submitted restoration proves the screen clean (CLEANUP) before FAILED.
+  assert.equal(h.driver.state, 'CLEANUP');
+  h.clk.delay(200); await h.driver.tick(); // run cleanup to completion
   assert.equal(h.driver.state, 'FAILED');
   assert.equal(h.driver.failedForSession, true);
   h.driver.onFallback({ originalModel: 'claude-fable-5' });
@@ -316,7 +323,9 @@ test('driver: missing confirmation => FAILED on timeout (no blind retry)', async
   assert.equal(h.driver.state, 'RESTORING');
   // No confirmation events ever arrive. Advance past the default confirm window.
   h.clk.delay(16000);
-  await h.driver.tick();
+  await h.driver.tick(); // times out → CLEANUP
+  assert.equal(h.driver.state, 'CLEANUP');
+  h.clk.delay(200); await h.driver.tick(); // cleanup completes → FAILED
   assert.equal(h.driver.state, 'FAILED');
   assert.equal(h.driver.failedForSession, true);
   assert.ok(h.failures.some((r) => /timed out/.test(r)));
@@ -350,6 +359,8 @@ test('driver: rejected command (stderr) => FAILED', async () => {
   h.driver.onTurnComplete();
   h.clk.delay(200); await h.driver.tick();
   confirm(h.driver, 'claude-fable-5', { ok: false });
+  assert.equal(h.driver.state, 'CLEANUP'); // prove clean before FAILED
+  h.clk.delay(200); await h.driver.tick();
   assert.equal(h.driver.state, 'FAILED');
 });
 
@@ -448,6 +459,27 @@ test('driver: abort rolls back stranded /model text with Ctrl-U before clean', a
   assert.equal(h.driver.state, 'WATCHING');
 });
 
+test('driver: CLEANUP dismisses a LATE switch dialog before unblocking input (Sol re-review BLOCKER-1)', async () => {
+  // The safety property that makes auto shippable: even if a cached-switch
+  // dialog renders AFTER the confirmation window (the disputed race), input
+  // stays blocked in CLEANUP until the dialog is Escaped and the prompt is
+  // proven clean — a keystroke can never land in that modal.
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200); await h.driver.tick(); // SUBMITTED, awaiting confirmation
+  assert.equal(h.driver.state, 'RESTORING');
+  h.clk.delay(16000); await h.driver.tick(); // times out → CLEANUP
+  assert.equal(h.driver.state, 'CLEANUP');
+  // A late dialog appears while we are in cleanup.
+  h.detState.dialog = true;
+  assert.equal(h.driver.injectionActive(), true, 'input blocked while a late dialog is up');
+  h.clk.delay(200); await h.driver.tick(); // cleanup: Escapes the dialog, proves clean, settles
+  assert.ok(h.writes.includes('\x1b'), 'cleanup must Escape the late dialog');
+  assert.equal(h.driver.state, 'FAILED');
+  assert.equal(h.driver.injectionActive(), false, 'input flows only after the dialog is gone');
+});
+
 test('driver: input stays BLOCKED through confirmation, released only on verify (Sol re-review BLOCKER-1)', async () => {
   // injectionActive() is derived purely from state, so human input is blocked
   // from the first injected byte until the transcript positively resolves —
@@ -473,7 +505,10 @@ test('driver: input is unblocked (not leaked) after a confirmation timeout (Sol 
   await h.driver.tick(); // SUBMITTED, awaiting confirmation
   assert.equal(h.driver.injectionActive(), true);
   h.clk.delay(16000);
-  await h.driver.tick(); // confirmation window elapses → FAILED
+  await h.driver.tick(); // confirmation window elapses → CLEANUP
+  assert.equal(h.driver.state, 'CLEANUP');
+  assert.equal(h.driver.injectionActive(), true, 'input stays blocked THROUGH cleanup');
+  h.clk.delay(200); await h.driver.tick(); // cleanup completes → FAILED
   assert.equal(h.driver.state, 'FAILED');
-  assert.equal(h.driver.injectionActive(), false, 'derived state can never leave input blocked forever');
+  assert.equal(h.driver.injectionActive(), false, 'input flows again once cleanup settles');
 });
