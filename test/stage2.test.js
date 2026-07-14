@@ -171,7 +171,7 @@ test('injector: abort before echo => ABORTED, nothing submitted', async () => {
 
 // --- driver state machine ---
 
-function makeHarness({ autoEcho = true } = {}) {
+function makeHarness({ autoEcho = true, escapeClearsDialog = true, injectOverrides = {} } = {}) {
   const clk = fakeClock();
   const writes = [], notes = [], verified = [], failures = [];
   const detState = { idle: true, empty: true, echo: false, dialog: false, epoch: 0 };
@@ -189,10 +189,11 @@ function makeHarness({ autoEcho = true } = {}) {
     write: (s) => {
       writes.push(s);
       if (autoEcho && s.startsWith('/model')) detState.echo = true;
-      if (s === '\x1b') detState.dialog = false; // Escape dismisses a switch dialog
+      if (s === '\x1b' && escapeClearsDialog) detState.dialog = false; // Escape dismisses a switch dialog
     },
     detector, notifier, restoreTarget: makeRestoreTarget(null),
-    quiesceMs: 100, injectOpts: { echoTimeoutMs: 500, dialogWaitMs: 400, dialogStableMs: 20, submitIdleStableMs: 40, pollMs: 20 },
+    quiesceMs: 100,
+    injectOpts: { echoTimeoutMs: 500, dialogWaitMs: 400, dialogStableMs: 20, submitIdleStableMs: 40, pollMs: 20, ...injectOverrides },
   });
   driver.onBind(SESSION);
   return { clk, writes, notes, verified, failures, detState, driver };
@@ -457,6 +458,77 @@ test('driver: abort rolls back stranded /model text with Ctrl-U before clean', a
   assert.ok(h.writes.includes('\x15'), 'rollback should clear stranded text');
   assert.ok(!h.writes.includes('\r'));
   assert.equal(h.driver.state, 'WATCHING');
+});
+
+test('driver: CLEANUP that cannot prove clean fails CLOSED and never unblocks early (Sol audit BLOCKER-1)', async () => {
+  // If Escape does not dismiss the dialog (it stays stuck), cleanup must NOT
+  // settle-and-unblock on the first pass — it retries, keeping input blocked,
+  // and only after exhausting retries latches FAILED with a warning (never
+  // claims clean when it is not).
+  const h = makeHarness({ escapeClearsDialog: false, injectOverrides: { maxCleanupAttempts: 2, dialogWaitMs: 60, rollbackStableMs: 20 } });
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200); await h.driver.tick(); // SUBMITTED, awaiting confirmation
+  h.clk.delay(16000); await h.driver.tick(); // times out → CLEANUP
+  assert.equal(h.driver.state, 'CLEANUP');
+  h.detState.dialog = true; // a dialog is up and will NOT clear on Escape
+  // Each cleanup pass keeps input blocked and does NOT settle.
+  h.clk.delay(200); await h.driver.tick();
+  assert.equal(h.driver.state, 'CLEANUP');
+  assert.equal(h.driver.injectionActive(), true, 'input stays blocked while the screen is unclean');
+  h.clk.delay(200); await h.driver.tick();
+  assert.equal(h.driver.state, 'CLEANUP');
+  // Retries exhausted → fail closed.
+  h.clk.delay(200); await h.driver.tick();
+  assert.equal(h.driver.state, 'FAILED');
+  assert.ok(h.notes.some((n) => /dialog may still be open/.test(n)), 'must warn a dialog may be stranded');
+  assert.ok(h.writes.filter((w) => w === '\x1b').length >= 2, 're-Escapes the stuck dialog each pass');
+});
+
+test('driver: a SECOND fallback during a submitted restore routes through CLEANUP (Sol audit BLOCKER-2)', async () => {
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' }); // restore A
+  h.driver.onTurnComplete();
+  h.clk.delay(200); await h.driver.tick(); // A SUBMITTED, awaiting confirmation
+  assert.equal(h.driver.state, 'RESTORING');
+  assert.equal(h.driver.injectionActive(), true);
+  // Fallback B arrives before A confirms — must NOT drop to FALLBACK_PENDING and
+  // unblock while A's late dialog can still render.
+  h.driver.onFallback({ originalModel: 'claude-fable-5[1m]' });
+  assert.equal(h.driver.state, 'CLEANUP');
+  assert.equal(h.driver.injectionActive(), true, 'input blocked until A screen is proven clean');
+  h.clk.delay(200); await h.driver.tick(); // cleanup proves clean, then re-arms B
+  assert.equal(h.driver.pendingTarget, 'claude-fable-5[1m]', 'B (latest) is restored after cleanup');
+});
+
+test('driver: a transcript gap during CLEANUP DROPS a deferred fallback (Sol audit HIGH-3)', async () => {
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200); await h.driver.tick(); // A SUBMITTED, awaiting confirmation
+  h.driver.onUserActivity(); // user cancels while SUBMITTED → CLEANUP (watching)
+  assert.equal(h.driver.state, 'CLEANUP');
+  h.driver.onFallback({ originalModel: 'claude-fable-5[1m]' }); // B deferred
+  h.driver.onSensorGap(); // a gap invalidates our view → must drop B
+  h.clk.delay(200); await h.driver.tick(); // cleanup completes, re-arm step runs
+  assert.equal(h.driver.state, 'WATCHING');
+  assert.equal(h.driver.pendingTarget, null, 'the deferred fallback was dropped after the gap');
+});
+
+test('driver: a deferred fallback SURVIVES a mere user keystroke during CLEANUP (HIGH-3 refuted half)', async () => {
+  // The user typing does NOT invalidate a real pending fallback — it is still a
+  // legitimate restore and must be re-armed after cleanup (this is why the
+  // user-activity half of the finding was refuted, not "fixed").
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200); await h.driver.tick();
+  h.driver.onUserActivity(); // → CLEANUP
+  assert.equal(h.driver.state, 'CLEANUP');
+  h.driver.onFallback({ originalModel: 'claude-fable-5[1m]' }); // B deferred
+  h.driver.onUserActivity(); // a keystroke — must NOT drop B
+  h.clk.delay(200); await h.driver.tick();
+  assert.equal(h.driver.pendingTarget, 'claude-fable-5[1m]', 'a real deferred fallback is preserved');
 });
 
 test('driver: CLEANUP dismisses a LATE switch dialog before unblocking input (Sol re-review BLOCKER-1)', async () => {

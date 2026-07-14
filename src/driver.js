@@ -61,6 +61,7 @@ export function createDriver({
   let activeProgress = null;
   let cleanupOutcome = null; // 'watching' | 'failed' — where CLEANUP settles
   let cleaning = false; // guards the async cleanup pass against re-entry
+  let cleanupAttempts = 0; // bounded retries when the screen won't come clean
   let deferredFallbackTarget = null; // a fallback that arrived mid-CLEANUP
 
   function touch() { lastActivity = now(); }
@@ -104,16 +105,23 @@ export function createDriver({
       (state === States.RESTORING || state === States.COMMAND_ACCEPTED);
   }
 
+  // Enter the CLEANUP phase: keep input blocked while a fresh attempt proves the
+  // screen clean (dismissing any late dialog), then settle to `outcome`.
+  function enterCleanup(outcome) {
+    state = States.CLEANUP;
+    cleanupOutcome = outcome;
+    cleanupAttempts = 0;
+    confirmPhase = null;
+    pendingTarget = null;
+  }
+
   function cancelPending(reason) {
+    // While cleaning, a cancel cannot short-circuit the clean-prove (input must
+    // stay blocked); it is a no-op except that a sensor gap / session reset,
+    // which invalidate our view, clear a deferred fallback via their own paths.
     if (state === States.WATCHING || state === States.MODEL_VERIFIED || state === States.CLEANUP) return;
     if (state !== States.FAILED) notifier.note?.(`restoration cancelled (${reason})`);
-    if (submittedAwaiting()) {
-      state = States.CLEANUP;
-      cleanupOutcome = 'watching';
-      confirmPhase = null;
-      pendingTarget = null;
-      return;
-    }
+    if (submittedAwaiting()) { enterCleanup('watching'); return; }
     resetToWatching();
   }
 
@@ -123,12 +131,8 @@ export function createDriver({
     confirmPhase = null;
     pendingTarget = null;
     notifier.restoreFailed?.(target, reason);
-    if (submittedAwaiting()) {
-      // Defer the terminal FAILED until CLEANUP has dismissed any late dialog.
-      state = States.CLEANUP;
-      cleanupOutcome = 'failed';
-      return;
-    }
+    // Defer the terminal FAILED until CLEANUP has dismissed any late dialog.
+    if (submittedAwaiting()) { enterCleanup('failed'); return; }
     state = States.FAILED;
     activeProgress = null;
     signalAbort();
@@ -221,6 +225,17 @@ export function createDriver({
       // A fallback arriving mid-CLEANUP is held until cleanup finishes, then
       // re-armed — never interrupts an in-progress screen cleanup.
       if (state === States.CLEANUP) { deferredFallbackTarget = target; return; }
+      // A SECOND fallback while a prior restore is submitted-but-unconfirmed must
+      // NOT drop straight to FALLBACK_PENDING — that would unblock input while
+      // the first restore's late dialog can still render (Sol audit BLOCKER-2).
+      // Route through CLEANUP to prove that screen clean first, then restore to
+      // the newer target.
+      if (submittedAwaiting()) {
+        signalAbort();
+        deferredFallbackTarget = target;
+        enterCleanup('watching');
+        return;
+      }
       if (state === States.RESTORING || state === States.COMMAND_ACCEPTED) signalAbort();
       pendingTarget = target;
       if (state !== States.FALLBACK_PENDING) state = States.FALLBACK_PENDING;
@@ -269,7 +284,11 @@ export function createDriver({
     // Abort any pending/active restoration rather than acting on a partial view
     // (Sol re-review HIGH-2). Queue balance is also reset — its running count
     // can no longer be trusted after a gap.
-    onSensorGap() { queueBalance = 0; cancelPending('transcript gap'); },
+    // A gap invalidates our view, so ALSO drop any deferred fallback — re-arming
+    // it after cleanup would act on possibly-stale state (Sol audit HIGH-3, the
+    // sensor-gap half; a user keystroke does NOT invalidate a real pending
+    // fallback, so that path intentionally keeps it).
+    onSensorGap() { queueBalance = 0; deferredFallbackTarget = null; cancelPending('transcript gap'); },
     // The PTY child exited: abort any in-flight injection/rollback immediately
     // so it stops awaiting timers and never writes to the dead PTY (Sol
     // MEDIUM-1). No notification — the run is ending.
@@ -332,21 +351,39 @@ export function createDriver({
 
       // CLEANUP: a submitted restoration ended without a positive verify. Prove
       // the screen clean — dismissing any late switch dialog across the full
-      // horizon — BEFORE settling and unblocking input (Sol re-review BLOCKER-1).
+      // horizon — BEFORE settling and unblocking input (Sol audit BLOCKER-1).
       if (state === States.CLEANUP) {
         cleaning = true;
         const gen = sessionGen;
+        const maxAttempts = injectOpts.maxCleanupAttempts ?? 3;
+        let rb;
         try {
-          await rollback({ submitted: true }, gen);
-        } catch { /* best effort; settle regardless */ } finally {
+          rb = await rollback({ submitted: true }, gen);
+        } catch { rb = 'unclean'; /* treat a cleanup error as not-clean */ } finally {
           cleaning = false;
-          // If the session moved on / child exited during cleanup, the switch or
-          // exit path already owns the state — don't clobber it.
-          if (gen === sessionGen && !terminated) {
-            const outcome = cleanupOutcome;
+          if (gen !== sessionGen || terminated || rb === 'superseded') {
+            // Session moved on / child exited: the switch or exit path owns the
+            // state now — don't clobber it, and don't unblock here.
+          } else if (rb !== 'clean' && cleanupAttempts < maxAttempts) {
+            // The screen is NOT proven clean (a dialog may still be open). Do
+            // NOT settle or unblock — stay in CLEANUP and retry on the next tick
+            // so input keeps being blocked (Sol audit BLOCKER-1). The full-horizon
+            // rollback also re-Escapes a dialog each pass.
+            cleanupAttempts++;
+          } else {
+            // Clean, OR we exhausted retries without proving clean. On the
+            // latter, fail CLOSED: latch FAILED (notify-only) and warn that a
+            // dialog may be stranded — never claim clean when it is not.
+            const proven = rb === 'clean';
+            const outcome = proven ? cleanupOutcome : 'failed';
+            if (!proven) {
+              failedForSession = true;
+              notifier.note?.('could not confirm a clean prompt after an auto-restore; a switch dialog may still be open');
+            }
             cleanupOutcome = null;
             activeProgress = null;
             confirmPhase = null;
+            cleanupAttempts = 0;
             if (outcome === 'failed') {
               state = States.FAILED;
             } else {
@@ -362,8 +399,8 @@ export function createDriver({
               state = States.FALLBACK_PENDING;
               evaluatePending();
             }
+            onInjectionEnd(); // honor a deferred Ctrl-Z suspend (only once settled)
           }
-          onInjectionEnd(); // honor a deferred Ctrl-Z suspend
         }
         return;
       }

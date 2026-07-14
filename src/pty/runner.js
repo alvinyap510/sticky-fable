@@ -58,7 +58,13 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
   // input (Sol re-review LOW-1).
   function onRestorationEnd() {
     inputDropWarned = false;
-    if (pendingSuspend) { pendingSuspend = false; suspendSelf(); }
+    // Honor a deferred Ctrl-Z — but NOT if the child already exited (Sol audit
+    // MEDIUM-6): suspending ourselves after claude is gone would leave the shell
+    // job stopped until the user runs `fg`. We are exiting anyway.
+    if (pendingSuspend) {
+      pendingSuspend = false;
+      if (!childExited) suspendSelf();
+    }
   }
 
   function bind(sessionId, transcriptPath, source) {

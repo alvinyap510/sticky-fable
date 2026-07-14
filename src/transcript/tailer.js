@@ -128,7 +128,11 @@ export function createTailer(filePath, {
       remainder = '';
       if (!skippingOversized) {
         skippingOversized = true;
-        onError(new Error('oversized transcript line discarded'));
+        // Dropping a whole transcript line is a genuine SENSOR GAP (the line
+        // could be a fallback or a queue-operation) — surface it via onRecovery
+        // so the owner cancels pending work and resets queue balance, rather
+        // than onError which the auto runner ignores (Sol audit HIGH-5).
+        onRecovery('oversized line discarded (possible sensor gap)');
       }
     }
   }
