@@ -12,7 +12,7 @@ import { shellQuote } from '../src/hooks/inject.js';
 import { loadConfig, makeRestoreTarget, MODEL_PATTERN } from '../src/config.js';
 import { isEligibleFallback, summarizeFallback, modelCommandOutcome } from '../src/transcript/events.js';
 import { createTailer } from '../src/transcript/tailer.js';
-import { parseVersion, sensorsSupported, actuatorSupported, isValidatedVersion } from '../src/version.js';
+import { parseVersion, sensorsSupported, actuatorSupported, isValidatedVersion, settingsFlagSupported } from '../src/version.js';
 import { routeSessionStart } from '../src/hooks/session-router.js';
 
 const tty = { platform: 'darwin', stdinIsTTY: true, stdoutIsTTY: true };
@@ -177,6 +177,18 @@ test('session-router: source-constrained binding cannot rebind backward (Sol re-
   // But a genuinely new clear target (unseen) still switches forward.
   const C = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
   assert.equal(routeSessionStart({ sessionId: C, transcriptPath: '/p/C.jsonl', source: 'clear' }, boundB, seen).action, 'switch-bind');
+});
+
+test('settingsFlagSupported: reads --help to confirm the flag before we append it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-help-'));
+  const withFlag = path.join(dir, 'has');
+  const without = path.join(dir, 'lacks');
+  fs.writeFileSync(withFlag, '#!/bin/sh\necho "Usage: claude [options]"\necho "  --settings <file>  load settings"\n', { mode: 0o755 });
+  fs.writeFileSync(without, '#!/bin/sh\necho "Acme gateway 3.5.9"\necho "  --config <file>  our own thing"\n', { mode: 0o755 });
+  assert.equal(await settingsFlagSupported(withFlag), true);
+  assert.equal(await settingsFlagSupported(without), false);
+  assert.equal(await settingsFlagSupported(path.join(dir, 'nonexistent')), false);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 async function waitFor(cond, ms = 2000) {

@@ -2,7 +2,7 @@ import { loadConfig, makeRestoreTarget } from './config.js';
 import { resolveClaude } from './resolve-claude.js';
 import { classify } from './classify.js';
 import { createNotifier } from './notifier.js';
-import { resolveVersion, sensorsSupported, actuatorSupported, isValidatedVersion, capabilityFor } from './version.js';
+import { resolveVersion, settingsFlagSupported, sensorsSupported, actuatorSupported, isValidatedVersion, capabilityFor } from './version.js';
 import { runSensed } from './sensed.js';
 import { runPty } from './pty/runner.js';
 import { spawnMirrored, ACTIVE_ENV } from './spawn-utils.js';
@@ -72,12 +72,23 @@ export async function main(argv, env = process.env) {
 
   // Version policy (permissive, safe-by-degradation — see version.js). Sensors
   // run on any version at/above the instrumentable floor; below it (or when the
-  // user opts out) we run plain passthrough so we never append an unsupported
-  // `--settings` to an ancient claude.
-  const version = await resolveVersion(claudePath);
+  // user opts out) we run plain passthrough. We ALSO confirm the running claude
+  // actually accepts `--settings` (from its own --help) before appending it —
+  // so an odd build/shim/future major can never break startup with an
+  // unsupported flag (Sol verification HIGH). Both probes run in parallel.
+  const [version, hasSettingsFlag] = await Promise.all([
+    resolveVersion(claudePath),
+    settingsFlagSupported(claudePath),
+  ]);
   if (!sensorsSupported(version, env)) {
     notifier.warn(
       `claude version ${version?.raw ?? 'unknown'} predates the hook/transcript support this needs; running unwatched`,
+    );
+    return spawnMirrored(claudePath, argv, { ...env, [ACTIVE_ENV]: '1' });
+  }
+  if (!hasSettingsFlag) {
+    notifier.warn(
+      "this claude build does not expose the `--settings` flag the hook channel needs; running unwatched",
     );
     return spawnMirrored(claudePath, argv, { ...env, [ACTIVE_ENV]: '1' });
   }

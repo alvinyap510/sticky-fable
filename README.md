@@ -51,7 +51,7 @@ Because the classifier scores **per message**, re-asserting your model genuinely
 
 Set `STICKY_FABLE_MODE=auto` to enable it. `claude` runs under a PTY (via the optional `@lydell/node-pty` dependency; if it can't load, auto degrades to notify). On a detected fallback, at a provably clean prompt (empty input box, drained message queue, no dialogs, full quiescence) the wrapper performs a guarded, echo-verified two-phase `/model` injection restoring the exact `originalModel` the fallback displaced (so a `[1m]` session returns to 1M context), confirms the switch from the transcript, and never blindly retries.
 
-Validated end-to-end against real `claude` 2.1.207 on macOS (`references/gate-findings.md`), including the real cached-conversation "Switch model?" dialog (geometry and its ~4.5s render latency), a safe stranded-text rollback on echo failure, and autonomous confirmation while you are away (the `<local-command-stdout>` success event verifies the switch without needing a new turn). The default stays `notify` until the same passes across Linux and additional terminals; until then auto is opt-in and degrades to notify on any unvalidated version or when the PTY backend is unavailable.
+Validated end-to-end against real `claude` 2.1.207 on macOS (`references/gate-findings.md`), including the real cached-conversation "Switch model?" dialog (geometry and its ~4.5s render latency), a safe stranded-text rollback on echo failure, and autonomous confirmation while you are away (the `<local-command-stdout>` success event verifies the switch without needing a new turn). Auto **attempts** the restore on any watched version and safely degrades to notify if the TUI markers don't match (the injector only submits after an exact echo; the screen model fails closed). It also degrades to notify if the PTY backend is unavailable. The default stays `notify` until the full end-to-end path is validated across Linux and additional terminals.
 
 ## Install
 
@@ -69,7 +69,7 @@ Notify mode has zero runtime dependencies. Auto mode uses one **optional** depen
 
 | Variable | Behavior |
 | --- | --- |
-| `STICKY_FABLE_MODE` | `notify` (default). `auto` enables Stage 2 guarded auto-restore (needs a validated claude version + a working PTY backend; otherwise degrades to notify with a warning). |
+| `STICKY_FABLE_MODE` | `notify` (default). `auto` enables guarded auto-restore (needs a working PTY backend; degrades to notify with a warning otherwise, and to notify if a version's TUI doesn't match). |
 | `STICKY_FABLE_MODEL` | Explicit restore-target override (else the fallback's own `originalModel` is restored). Validated against a strict allowlist pattern (permits forms like `claude-fable-5[1m]`). |
 | `STICKY_FABLE_NO_WATCH` | Set to `1` to disable watching entirely (pure passthrough) on any version. |
 | `STICKY_FABLE_FORCE_WATCH` | Set to `1` to force watching even when the version can't be parsed, or when the environment looks like a nested Claude Code session. |

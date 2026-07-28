@@ -187,11 +187,15 @@ export function createDriver({
     } else if (progress.typed) {
       if (superseded()) return 'superseded';
       // Clear our own stranded `/model <target>` text. The gate proved the box
-      // empty first, so this only deletes what we typed. Use Ctrl-U AND a run of
-      // backspaces (DEL) — Ctrl-U can be rebound (Sol audit; keybindings are
-      // user-configurable), but backspace clearing a short line is robust.
+      // empty first, so this only deletes what we typed. Ctrl-U only — NOT
+      // backspace: any key can be rebound (Claude Code keybindings are
+      // user-configurable), and a backspace rebound to `chat:submit` would
+      // BLIND-SUBMIT the command, the exact single-shot hazard the two-phase
+      // design avoids (Sol verification). If Ctrl-U is itself rebound, the
+      // stranded text is `/model <target>`, which is benign — submitting it just
+      // performs the intended restore — and the stability check below then
+      // reports 'unclean' so we never claim a clean prompt we didn't prove.
       write('\x15');
-      write('\x7f'.repeat(80)); // ample to cover any `/model <id>` length
     } else {
       return 'clean'; // nothing was sent
     }
@@ -486,6 +490,15 @@ export function createDriver({
             // re-Escapes and waits for a repaint to restore trust before it
             // eventually settles. Preserve the failure disposition.
             if (failure) { failedForSession = true; notifier.restoreFailed?.(target, reason); }
+            // A fallback that arrived DURING this injection (aborting it) lives
+            // in pendingTarget (an ABORTED inject leaves pendingTarget null on a
+            // user cancel, or set to the new target on a fallback). enterCleanup
+            // would clear it, so carry it over as the deferred target to re-arm
+            // after cleanup (Sol verification HIGH). Not on a failure — that
+            // latches notify-only anyway.
+            if (!failure && pendingTarget) {
+              deferredFallbackTarget = pendingTarget;
+            }
             enterCleanup(failure ? 'failed' : 'watching');
           } else if (failure) {
             // Proven clean → releasing input is safe; the inject still failed.

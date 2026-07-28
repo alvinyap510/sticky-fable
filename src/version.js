@@ -49,6 +49,23 @@ export function resolveVersion(claudePath, { timeoutMs = 10_000 } = {}) {
   });
 }
 
+// DEFINITIVELY check that this claude binary accepts the `--settings` flag we
+// append for the hook channel — by reading its own `--help`. This is what makes
+// instrumentation safe on ANY build (Sol verification HIGH): a version number
+// is not proof (an enterprise shim can print `Acme gateway 3.5.9`, or a future
+// major could drop the flag). If `--help` doesn't advertise `--settings`, we run
+// plain passthrough so we never break startup with an unsupported flag. Returns
+// false conservatively if help can't be read.
+export function settingsFlagSupported(claudePath, { timeoutMs = 10_000 } = {}) {
+  return new Promise((resolve) => {
+    execFile(claudePath, ['--help'], { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (_err, stdout, stderr) => {
+      const help = `${stdout ?? ''}${stderr ?? ''}`;
+      if (!help) return resolve(false);
+      resolve(/(^|\s)--settings\b/.test(help));
+    });
+  });
+}
+
 function atLeast(v, min) {
   if (!v) return false;
   if (v.major !== min.major) return v.major > min.major;

@@ -535,6 +535,38 @@ test('driver: CLEANUP that cannot prove clean fails CLOSED and never unblocks ea
   assert.ok(h.writes.filter((w) => w === '\x1b').length >= 2, 're-Escapes the stuck dialog each pass');
 });
 
+test('driver: a fallback during ACTIVE injection survives an unclean abort-cleanup (Sol verification HIGH)', async () => {
+  // Fallback B arrives while injecting A; A aborts; A's rollback is unclean (a
+  // resize taints the screen). B must be carried through CLEANUP and re-armed
+  // once the screen is proven clean — never dropped.
+  const clk = fakeClock();
+  const detState = { idle: true };
+  let rbStarted = false, allowIdle = false;
+  const detector = {
+    feed() {}, isIdle: () => detState.idle && (!rbStarted || allowIdle), isBusy: () => false,
+    sawEcho: () => false, // A's echo never appears
+    switchDialogReady: () => false, looksLikeDialog: () => false, epoch: () => 0,
+  };
+  const driver = createDriver({
+    now: clk.now, delay: clk.delay,
+    write: (s) => { if (s === '\x15') rbStarted = true; }, // rollback taints "provably idle"
+    detector, notifier: { fallbackDetected() {}, note() {}, restoreVerified() {}, restoreFailed() {} },
+    restoreTarget: makeRestoreTarget(null),
+    quiesceMs: 100, injectOpts: { echoTimeoutMs: 200, dialogWaitMs: 60, rollbackStableMs: 20, pollMs: 20, maxCleanupAttempts: 3 },
+  });
+  driver.onBind(SESSION);
+  driver.onFallback({ originalModel: 'claude-fable-5' }); // A
+  driver.onTurnComplete();
+  clk.delay(200);
+  const tickP = driver.tick();          // begins injecting A (echo stalls)
+  driver.onFallback({ originalModel: 'claude-fable-5[1m]' }); // B during injection → aborts A
+  await tickP;                          // A → ABORTED → rollback unclean → defer B → CLEANUP
+  assert.equal(driver.state, 'CLEANUP');
+  allowIdle = true;                     // screen recovers (a repaint restores trust)
+  clk.delay(200); await driver.tick();  // cleanup proves clean → settle → re-arm B
+  assert.equal(driver.pendingTarget, 'claude-fable-5[1m]', 'B is re-armed, not lost');
+});
+
 test('driver: a SECOND fallback during a submitted restore routes through CLEANUP (Sol audit BLOCKER-2)', async () => {
   const h = makeHarness();
   h.driver.onFallback({ originalModel: 'claude-fable-5' }); // restore A
