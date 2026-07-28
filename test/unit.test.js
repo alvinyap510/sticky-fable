@@ -12,7 +12,7 @@ import { shellQuote } from '../src/hooks/inject.js';
 import { loadConfig, makeRestoreTarget, MODEL_PATTERN } from '../src/config.js';
 import { isEligibleFallback, summarizeFallback, modelCommandOutcome } from '../src/transcript/events.js';
 import { createTailer } from '../src/transcript/tailer.js';
-import { parseVersion, sensorsSupported } from '../src/version.js';
+import { parseVersion, sensorsSupported, actuatorSupported, isValidatedVersion } from '../src/version.js';
 import { routeSessionStart } from '../src/hooks/session-router.js';
 
 const tty = { platform: 'darwin', stdinIsTTY: true, stdoutIsTTY: true };
@@ -119,13 +119,31 @@ test('events: only a real "Set model to" stdout confirms; unrelated stdout does 
   assert.equal(modelCommandOutcome(user('<local-command-stdout>Bye!</local-command-stdout>')), null);
 });
 
-test('version: parse + exact-allowlist capability gate with env escape hatch', () => {
+test('version: permissive, safe-by-degradation policy (compat across versions)', () => {
   assert.equal(parseVersion('2.1.204 (Claude Code)').raw, '2.1.204');
+
+  // Validated version → supported.
   assert.ok(sensorsSupported(parseVersion('2.1.204'), {}));
-  assert.ok(!sensorsSupported(parseVersion('2.1.0'), {}));
-  assert.ok(!sensorsSupported(parseVersion('3.0.0'), {}));
-  assert.ok(!sensorsSupported(null, { STICKY_FABLE_ALLOW_UNTESTED: '1' }));
-  assert.ok(sensorsSupported(parseVersion('2.2.0'), { STICKY_FABLE_ALLOW_UNTESTED: '1' }));
+  // Any version at/above the instrumentable floor (2.0.0) → supported, incl.
+  // ones we've never tested and FUTURE majors (detection is read-only + schema-
+  // validated, so it can only miss, never misfire).
+  assert.ok(sensorsSupported(parseVersion('2.1.0'), {}));
+  assert.ok(sensorsSupported(parseVersion('2.2.0'), {}));
+  assert.ok(sensorsSupported(parseVersion('3.5.9'), {}));
+  // Below the floor → not instrumented (mechanisms assumed absent).
+  assert.ok(!sensorsSupported(parseVersion('1.9.0'), {}));
+  // Unknown/unparseable version → still attempted (safe, self-limiting).
+  assert.ok(sensorsSupported(null, {}));
+  // Explicit opt-out → off.
+  assert.ok(!sensorsSupported(parseVersion('2.1.207'), { STICKY_FABLE_NO_WATCH: '1' }));
+
+  // The actuator has the same reach (safe by construction; degrades to notify).
+  assert.equal(actuatorSupported(parseVersion('3.0.0'), {}), sensorsSupported(parseVersion('3.0.0'), {}));
+
+  // "Validated" is informational, not a gate.
+  assert.ok(isValidatedVersion(parseVersion('2.1.207')));
+  assert.ok(!isValidatedVersion(parseVersion('2.2.0')));
+  assert.ok(!isValidatedVersion(null));
 });
 
 test('session-router: source-constrained binding cannot rebind backward (Sol re-review HIGH-4)', () => {

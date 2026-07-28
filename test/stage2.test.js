@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createPromptDetector } from '../src/pty/prompt-detector.js';
+import { createPromptDetector, DEFAULT_MARKERS } from '../src/pty/prompt-detector.js';
 import { containsHumanInput, PASTE_START, PASTE_END } from '../src/pty/input-classifier.js';
 import { injectModel, InjectResult } from '../src/pty/injector.js';
 import { createDriver } from '../src/driver.js';
@@ -14,6 +14,19 @@ import {
 const SESSION = '00000000-0000-4000-8000-000000000000';
 
 // --- prompt detector (screen model) ---
+
+test('detector: version-sensitive markers are configurable (capability adapter)', () => {
+  // A hypothetical future version with different footer/glyph strings works when
+  // supplied custom markers — the single seam for cross-version marker changes.
+  const markers = { ...DEFAULT_MARKERS, idle: 'press ? for help', promptGlyph: '»' };
+  const d = createPromptDetector({ cols: 80, rows: 24, markers });
+  d.feed('\x1b[2J\x1b[H» \r\n· press ? for help ·');
+  assert.equal(d.isIdle(), true);
+  // The default detector must NOT read that alternate TUI as idle (fail-closed).
+  const d2 = createPromptDetector({ cols: 80, rows: 24 });
+  d2.feed('\x1b[2J\x1b[H» \r\n· press ? for help ·');
+  assert.equal(d2.isIdle(), false);
+});
 
 test('detector: idle requires an EMPTY input box, not just the idle footer', () => {
   const d = createPromptDetector();

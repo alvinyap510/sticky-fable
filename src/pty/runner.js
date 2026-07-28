@@ -21,7 +21,7 @@ const SIGNAL_NAME = Object.fromEntries(
 // whole setup is resource-scoped so any failure restores the terminal and
 // cleans up (review B5/H11). Returns { code, signal }, or null if the PTY
 // backend is unavailable so the caller can fall back to notify-only.
-export async function runPty(claudePath, argv, { env = process.env, notifier, restoreTarget }) {
+export async function runPty(claudePath, argv, { env = process.env, notifier, restoreTarget, capability = {} }) {
   const backend = await loadPtyBackend();
   if (!backend) return null;
 
@@ -30,7 +30,11 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
   const stdin = process.stdin;
   const stdout = process.stdout;
 
-  const detector = createPromptDetector({ cols: stdout.columns || 120, rows: stdout.rows || 32 });
+  // `capability` carries version-sensitive TUI markers (default today); passing
+  // it here is the single seam that adapts detection to a future claude TUI.
+  const detector = createPromptDetector({
+    cols: stdout.columns || 120, rows: stdout.rows || 32, ...capability,
+  });
 
   let pty = null;
   let tailer = null;

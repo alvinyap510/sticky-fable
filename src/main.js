@@ -2,7 +2,7 @@ import { loadConfig, makeRestoreTarget } from './config.js';
 import { resolveClaude } from './resolve-claude.js';
 import { classify } from './classify.js';
 import { createNotifier } from './notifier.js';
-import { resolveVersion, sensorsSupported, actuatorSupported } from './version.js';
+import { resolveVersion, sensorsSupported, actuatorSupported, isValidatedVersion, capabilityFor } from './version.js';
 import { runSensed } from './sensed.js';
 import { runPty } from './pty/runner.js';
 import { spawnMirrored, ACTIVE_ENV } from './spawn-utils.js';
@@ -70,33 +70,39 @@ export async function main(argv, env = process.env) {
     return spawnMirrored(claudePath, argv, { ...env, [ACTIVE_ENV]: '1' });
   }
 
-  // Unknown claude version/schema: injection would be Stage 2's concern;
-  // for sensors the rule is "never guess an unverified schema" — run
-  // unwatched with one warning (PLAN_FINAL A10).
+  // Version policy (permissive, safe-by-degradation — see version.js). Sensors
+  // run on any version at/above the instrumentable floor; below it (or when the
+  // user opts out) we run plain passthrough so we never append an unsupported
+  // `--settings` to an ancient claude.
   const version = await resolveVersion(claudePath);
   if (!sensorsSupported(version, env)) {
     notifier.warn(
-      `claude version ${version?.raw ?? 'unknown'} is untested with this release; running unwatched`,
+      `claude version ${version?.raw ?? 'unknown'} predates the hook/transcript support this needs; running unwatched`,
     );
     return spawnMirrored(claudePath, argv, { ...env, [ACTIVE_ENV]: '1' });
   }
+  // On a version we have not empirically validated end-to-end, note that
+  // detection is schema-validated (safe) and auto degrades to notify if the TUI
+  // differs — but do NOT disable it. Detection is read-only and can't misfire.
+  if (!isValidatedVersion(version)) {
+    notifier.note(
+      `claude ${version?.raw ?? 'unknown'} is not in the validated set; ` +
+      'running with schema-validated detection (auto-restore degrades to notify if the TUI differs)',
+    );
+  }
 
   // auto mode: run under a PTY so the driver can inject `/model` at a clean
-  // prompt. Requires an EXACT-validated version for the version-sensitive
-  // prompt/dialog parsing (review H9); an untested version stays notify-only.
-  // If the PTY backend can't load (unsupported platform / missing prebuild),
-  // degrade to inherited-stdio notify-only.
-  if (config.mode === 'auto') {
-    if (!actuatorSupported(version, env)) {
-      notifier.warn(
-        `auto-restore needs a validated claude version (have ${version?.raw ?? 'unknown'}); running notify-only`,
-      );
-    } else {
-      const restoreTarget = makeRestoreTarget(config.modelOverride);
-      const result = await runPty(claudePath, argv, { env, notifier, restoreTarget });
-      if (result !== null) return result;
-      notifier.warn('PTY backend unavailable; running in notify-only mode');
-    }
+  // prompt and auto-confirm the switch dialog. Safe on unvalidated versions —
+  // the injector's echo-verify, the fail-closed screen model, and CLEANUP make
+  // it degrade to notify on any TUI mismatch rather than misfire. If the PTY
+  // backend can't load (unsupported platform / missing prebuild), degrade to
+  // inherited-stdio notify-only.
+  if (config.mode === 'auto' && actuatorSupported(version, env)) {
+    const restoreTarget = makeRestoreTarget(config.modelOverride);
+    const capability = capabilityFor(version); // version-sensitive TUI markers (default today)
+    const result = await runPty(claudePath, argv, { env, notifier, restoreTarget, capability });
+    if (result !== null) return result;
+    notifier.warn('PTY backend unavailable; running in notify-only mode');
   }
 
   return runSensed(claudePath, argv, { env, notifier });

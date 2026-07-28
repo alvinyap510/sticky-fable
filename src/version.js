@@ -1,19 +1,39 @@
 import { execFile } from 'node:child_process';
 
-// Version resolution + capability gate (PLAN_FINAL §2, round-3 condition 3).
-// Resolved on every launch: claude updates independently of sticky-fable.
+// Version resolution + capability policy.
 //
-// Policy: never guess an unverified schema (PLAN_FINAL A10, review finding
-// H8). Sensors run only on versions whose hook + transcript behavior has
-// been validated against fixtures. Everything else runs unwatched — unless
-// the user explicitly opts in with STICKY_FABLE_ALLOW_UNTESTED=1
-// (environment-only config, consistent with A7).
-// Each entry has been empirically validated against real transcripts/TUI:
-//   2.1.204 — original round-2 validation (23 real fallback events).
-//   2.1.207 — Stage-2 gate validation on 2026-07-14 (references/gate-findings.md):
-//             fallback schema, /model footprint, assistant model, SessionStart,
-//             Stop/UserPromptSubmit hooks, and the cached-switch dialog geometry.
-export const TESTED_VERSIONS = new Set(['2.1.204', '2.1.207']);
+// COMPATIBILITY PHILOSOPHY: sticky-fable aims to work across Claude Code
+// versions, not just an exact allowlist. Safety comes from RUNTIME mechanisms,
+// not from a version gate:
+//
+//   - Detection is READ-ONLY and every fallback event is strictly schema-
+//     validated (transcript/events.js). A version whose transcript schema
+//     differs simply produces NO detection (a miss), never a false one — so
+//     running detection on any version is safe, and it is fully TUI-independent
+//     (it reads the JSONL, not the screen).
+//
+//   - The actuator is SAFE BY CONSTRUCTION: the two-phase injector only sends a
+//     carriage return after seeing the EXACT `/model <target>` echo on the input
+//     line; the screen model fails CLOSED on any op it does not understand; and
+//     CLEANUP proves the prompt clean (dismissing any dialog) before releasing
+//     input. On a version whose TUI differs, the echo never matches, or the
+//     switch dialog is never recognized — so the injection aborts and degrades
+//     to notify. It cannot strand the terminal.
+//
+// Therefore the gate is PERMISSIVE with graceful degradation, not a hard
+// allowlist. The only hard floor is a minimum version below which the hook +
+// `--settings` instrumentation itself is assumed absent (there we run plain
+// passthrough so we never append an unsupported flag to an ancient claude).
+
+// Versions whose hooks + transcript + fallback schema (and, for auto, the TUI
+// dialog geometry) have been EMPIRICALLY validated. Used for messaging and the
+// eventual "auto becomes the default" decision — NOT as a hard gate.
+export const VALIDATED_VERSIONS = new Set(['2.1.204', '2.1.207']);
+
+// Minimum version at which the injected `--settings` hook channel + transcript
+// JSONL are assumed to exist. Below this we do not instrument (plain passthrough)
+// so an unsupported `--settings` can never break an old claude.
+const MIN_INSTRUMENTABLE = { major: 2, minor: 0, patch: 0 };
 
 export function parseVersion(text) {
   const m = /(\d+)\.(\d+)\.(\d+)/.exec(text ?? '');
@@ -29,19 +49,46 @@ export function resolveVersion(claudePath, { timeoutMs = 10_000 } = {}) {
   });
 }
 
-// Detector/notify compatibility: may be relaxed with STICKY_FABLE_ALLOW_UNTESTED
-// for schema experimentation (notify-only carries no injection risk).
-export function sensorsSupported(version, env = process.env) {
-  if (!version) return false;
-  if (TESTED_VERSIONS.has(version.raw)) return true;
-  return env.STICKY_FABLE_ALLOW_UNTESTED === '1';
+function atLeast(v, min) {
+  if (!v) return false;
+  if (v.major !== min.major) return v.major > min.major;
+  if (v.minor !== min.minor) return v.minor > min.minor;
+  return v.patch >= min.patch;
 }
 
-// Actuator compatibility (auto-injection): version-sensitive prompt/dialog
-// parsing must be exactly validated (review H9). The detector escape hatch
-// does NOT enable it; a separate, explicitly dangerous override is required.
+// Sensors (detection + notify). Safe on any recognized version at/above the
+// instrumentable floor. An UNPARSEABLE version string (e.g. a future format
+// change) is still attempted — detection is read-only and self-limiting, so the
+// worst case is that nothing is detected. `STICKY_FABLE_NO_WATCH=1` opts out
+// entirely (pure passthrough).
+export function sensorsSupported(version, env = process.env) {
+  if (env.STICKY_FABLE_NO_WATCH === '1') return false;
+  if (!version) return true; // unknown version → attempt; detection can't misfire
+  return atLeast(version, MIN_INSTRUMENTABLE);
+}
+
+// Actuator (auto injection). Same reach as sensors: the injector's echo
+// verification, the fail-closed screen model, and CLEANUP make it safe on
+// unvalidated versions — it degrades to notify on any TUI mismatch. Auto is
+// still opt-in via STICKY_FABLE_MODE=auto.
 export function actuatorSupported(version, env = process.env) {
-  if (!version) return false;
-  if (TESTED_VERSIONS.has(version.raw)) return true;
-  return env.STICKY_FABLE_DANGEROUSLY_ALLOW_UNTESTED_ACTUATOR === '1';
+  return sensorsSupported(version, env);
+}
+
+// Has the running version been empirically validated end-to-end? Drives the
+// informational note and (later) whether auto may be the DEFAULT rather than
+// opt-in. Not a capability gate.
+export function isValidatedVersion(version) {
+  return !!version && VALIDATED_VERSIONS.has(version.raw);
+}
+
+// Capability adapter selector: the version-sensitive TUI markers to use. Today
+// every known version shares one marker set (prompt-detector's DEFAULT_MARKERS),
+// so this returns `{}` (use defaults). It is the single seam to add a per-version
+// marker override when a future release changes the strings — an unknown version
+// gets the latest-known markers and, if they are wrong, auto fails CLOSED to
+// notify (see prompt-detector). Returns options spreadable into
+// createPromptDetector.
+export function capabilityFor(_version) {
+  return {}; // default markers for all known versions
 }

@@ -1,23 +1,32 @@
 import { createScreen } from './screen.js';
 
-// Prompt detector (PLAN_FINAL A3, the one version-sensitive component), now
-// backed by a real screen model rather than a text-history tail — so it can
-// prove the input box is empty and the echo is exact (review B1/B3/B4).
+// Prompt detector (PLAN_FINAL A3, the one version-sensitive component), backed
+// by a real screen model so it can prove the input box is empty and the echo is
+// exact (review B1/B3/B4).
 //
-// Stable text signatures captured from real claude 2.1.204:
-//   busy footer  : "esc to interrupt"
-//   idle footer  : "? for shortcuts"
-//   input prompt : a line beginning with the "❯" glyph
-//   switch dialog: "Switch model?" + "1. Yes, switch to <t>" + "2. No, go back"
-//
-// Everything is a positive match on the CURRENT reconstructed screen; anything
-// ambiguous reads as not-ready so the driver waits or degrades to notify.
+// These text signatures are the ONLY version-sensitive surface in the tool. They
+// are captured from real claude 2.1.204/2.1.207 and exposed as `DEFAULT_MARKERS`
+// so a future version's strings can be supplied without code changes (a
+// capability adapter). They are matched POSITIVELY on the current reconstructed
+// screen and every check FAILS CLOSED — so if a version changes them, auto
+// simply never finds a clean prompt and degrades to notify (which is entirely
+// TUI-independent and keeps working). It can never misfire.
+export const DEFAULT_MARKERS = Object.freeze({
+  busy: 'esc to interrupt',        // busy footer
+  idle: '? for shortcuts',         // idle footer
+  promptGlyph: '❯',                // input prompt line
+  dialogTitle: 'Switch model?',    // cached-switch dialog title
+  yesOption: /\b(?:\d+\.\s*)?Yes, switch to\b/,
+  noOption: /\b(?:\d+\.\s*)?No, go back\b/,
+});
 
-const BUSY_MARKER = 'esc to interrupt';
-const IDLE_MARKER = '? for shortcuts';
-const PROMPT_GLYPH = '❯';
-
-export function createPromptDetector({ cols = 120, rows = 32 } = {}) {
+export function createPromptDetector({ cols = 120, rows = 32, markers = DEFAULT_MARKERS } = {}) {
+  const BUSY_MARKER = markers.busy;
+  const IDLE_MARKER = markers.idle;
+  const PROMPT_GLYPH = markers.promptGlyph;
+  const DIALOG_TITLE = markers.dialogTitle;
+  const YES_OPTION = markers.yesOption;
+  const NO_OPTION = markers.noOption;
   const screen = createScreen({ cols, rows });
 
   // The input line: the last screen row that starts with the prompt glyph.
@@ -78,7 +87,7 @@ export function createPromptDetector({ cols = 120, rows = 32 } = {}) {
       // unrelated rows elsewhere on screen can't compose a false dialog.
       let titleIdx = -1;
       for (let i = rows.length - 1; i >= 0; i--) {
-        if (rows[i].includes('Switch model?')) { titleIdx = i; break; }
+        if (rows[i].includes(DIALOG_TITLE)) { titleIdx = i; break; }
       }
       if (titleIdx === -1) return false;
       // The real 2.1.207 dialog puts a variable number of description lines
@@ -88,8 +97,8 @@ export function createPromptDetector({ cols = 120, rows = 32 } = {}) {
       // and require the two option rows to be ADJACENT to each other so stale
       // or unrelated rows elsewhere can't compose a false dialog (review M6).
       const region = rows.slice(titleIdx + 1, titleIdx + 14);
-      const yLocal = region.findIndex((r) => /\b(?:\d+\.\s*)?Yes, switch to\b/.test(r));
-      const nLocal = region.findIndex((r) => /\b(?:\d+\.\s*)?No, go back\b/.test(r));
+      const yLocal = region.findIndex((r) => YES_OPTION.test(r));
+      const nLocal = region.findIndex((r) => NO_OPTION.test(r));
       if (yLocal === -1 || nLocal === -1 || nLocal !== yLocal + 1) return false;
       const yesSelected = region[yLocal].trimStart().startsWith(PROMPT_GLYPH);
       const noSelected = region[nLocal].trimStart().startsWith(PROMPT_GLYPH);
@@ -100,7 +109,7 @@ export function createPromptDetector({ cols = 120, rows = 32 } = {}) {
     // switch dialog: any non-idle, non-busy modal content.
     looksLikeDialog() {
       const joined = screen.lines().join('\n');
-      return joined.includes('Switch model?') ||
+      return joined.includes(DIALOG_TITLE) ||
         /\b1\.\s|\bEsc to cancel\b|\bYes\b.*\bNo\b/.test(joined) && !footerIsIdle();
     },
 
