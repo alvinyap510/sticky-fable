@@ -183,8 +183,10 @@ test('settingsFlagSupported: reads --help to confirm the flag before we append i
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-help-'));
   const withFlag = path.join(dir, 'has');
   const without = path.join(dir, 'lacks');
-  fs.writeFileSync(withFlag, '#!/bin/sh\necho "Usage: claude [options]"\necho "  --settings <file>  load settings"\n', { mode: 0o755 });
-  fs.writeFileSync(without, '#!/bin/sh\necho "Acme gateway 3.5.9"\necho "  --config <file>  our own thing"\n', { mode: 0o755 });
+  fs.writeFileSync(withFlag, '#!/bin/sh\necho "Usage: claude [options]"\necho "  --settings <file-or-json>  load settings"\n', { mode: 0o755 });
+  // Must NOT match a DIFFERENT flag that merely starts with --settings, nor a
+  // prose mention (Sol verification: --settings-sources, "legacy --settings").
+  fs.writeFileSync(without, '#!/bin/sh\necho "Acme gateway 3.5.9"\necho "  --settings-sources <x>  a different flag"\necho "note: legacy --settings is unsupported"\n', { mode: 0o755 });
   assert.equal(await settingsFlagSupported(withFlag), true);
   assert.equal(await settingsFlagSupported(without), false);
   assert.equal(await settingsFlagSupported(path.join(dir, 'nonexistent')), false);

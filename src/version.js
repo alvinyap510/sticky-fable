@@ -41,9 +41,14 @@ export function parseVersion(text) {
   return { major: +m[1], minor: +m[2], patch: +m[3], raw: m[0] };
 }
 
-export function resolveVersion(claudePath, { timeoutMs = 10_000 } = {}) {
+// SIGKILL (not the default SIGTERM) so a hung/uncooperative child that ignores
+// SIGTERM is still hard-killed at the timeout — otherwise the callback never
+// fires and startup would hang forever (Sol verification MEDIUM).
+const PROBE_OPTS = { timeout: 10_000, killSignal: 'SIGKILL' };
+
+export function resolveVersion(claudePath, { timeoutMs = PROBE_OPTS.timeout } = {}) {
   return new Promise((resolve) => {
-    execFile(claudePath, ['--version'], { timeout: timeoutMs }, (err, stdout) => {
+    execFile(claudePath, ['--version'], { ...PROBE_OPTS, timeout: timeoutMs }, (err, stdout) => {
       resolve(err ? null : parseVersion(stdout));
     });
   });
@@ -56,12 +61,16 @@ export function resolveVersion(claudePath, { timeoutMs = 10_000 } = {}) {
 // major could drop the flag). If `--help` doesn't advertise `--settings`, we run
 // plain passthrough so we never break startup with an unsupported flag. Returns
 // false conservatively if help can't be read.
-export function settingsFlagSupported(claudePath, { timeoutMs = 10_000 } = {}) {
+export function settingsFlagSupported(claudePath, { timeoutMs = PROBE_OPTS.timeout } = {}) {
   return new Promise((resolve) => {
-    execFile(claudePath, ['--help'], { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (_err, stdout, stderr) => {
+    execFile(claudePath, ['--help'], { ...PROBE_OPTS, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (_err, stdout, stderr) => {
       const help = `${stdout ?? ''}${stderr ?? ''}`;
       if (!help) return resolve(false);
-      resolve(/(^|\s)--settings\b/.test(help));
+      // Match a real OPTION line for `--settings` — `--settings` followed by a
+      // value/`=`/end, at the start of a (trimmed) line. This rejects
+      // `--settings-sources` (a different flag; `-` is a \b so a bare \b would
+      // false-match it) and any prose mention of the flag (Sol verification HIGH).
+      resolve(/^\s*--settings(?:[=,\s]|$)/m.test(help));
     });
   });
 }
