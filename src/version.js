@@ -56,14 +56,18 @@ function atLeast(v, min) {
   return v.patch >= min.patch;
 }
 
-// Sensors (detection + notify). Safe on any recognized version at/above the
-// instrumentable floor. An UNPARSEABLE version string (e.g. a future format
-// change) is still attempted — detection is read-only and self-limiting, so the
-// worst case is that nothing is detected. `STICKY_FABLE_NO_WATCH=1` opts out
-// entirely (pure passthrough).
+// Sensors (detection + notify). Enabled on any PARSEABLE version at/above the
+// instrumentable floor — those are known to accept the appended `--settings`
+// hook channel (Anthropic changelog: `--settings` since 1.0.61, SessionStart
+// since 1.0.62; any 2.x has both). An UNPARSEABLE / null version (a non-standard
+// `--version`, e.g. an enterprise shim or a build that lacks the flag) is NOT
+// instrumented: appending `--settings` to a CLI that rejects it would make
+// claude exit with no session (Sol audit HIGH). Such a version runs plain
+// passthrough; the user can force it with STICKY_FABLE_FORCE_WATCH=1 if they
+// know the flag is supported. STICKY_FABLE_NO_WATCH=1 always opts out.
 export function sensorsSupported(version, env = process.env) {
   if (env.STICKY_FABLE_NO_WATCH === '1') return false;
-  if (!version) return true; // unknown version → attempt; detection can't misfire
+  if (!version) return env.STICKY_FABLE_FORCE_WATCH === '1';
   return atLeast(version, MIN_INSTRUMENTABLE);
 }
 

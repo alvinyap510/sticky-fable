@@ -132,8 +132,11 @@ test('version: permissive, safe-by-degradation policy (compat across versions)',
   assert.ok(sensorsSupported(parseVersion('3.5.9'), {}));
   // Below the floor → not instrumented (mechanisms assumed absent).
   assert.ok(!sensorsSupported(parseVersion('1.9.0'), {}));
-  // Unknown/unparseable version → still attempted (safe, self-limiting).
-  assert.ok(sensorsSupported(null, {}));
+  // Unknown/unparseable version (enterprise shim, odd --version) → NOT
+  // instrumented: appending --settings to a CLI that may reject it would break
+  // startup (Sol audit HIGH). Plain passthrough unless the user force-enables.
+  assert.ok(!sensorsSupported(null, {}));
+  assert.ok(sensorsSupported(null, { STICKY_FABLE_FORCE_WATCH: '1' }));
   // Explicit opt-out → off.
   assert.ok(!sensorsSupported(parseVersion('2.1.207'), { STICKY_FABLE_NO_WATCH: '1' }));
 

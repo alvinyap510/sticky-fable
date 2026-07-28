@@ -473,6 +473,43 @@ test('driver: abort rolls back stranded /model text with Ctrl-U before clean', a
   assert.equal(h.driver.state, 'WATCHING');
 });
 
+test('driver: an UNCLEAN inline rollback routes to CLEANUP, never releases input (Sol audit BLOCKER)', async () => {
+  // e.g. an echo-timeout where a resize taints the screen so the prompt cannot
+  // be proven clean. The driver must NOT release input after one rollback pass —
+  // it hands off to CLEANUP's bounded retry and only fails closed on exhaustion.
+  const clk = fakeClock();
+  const detState = { idle: true, dialog: false };
+  let rollbackStarted = false;
+  const detector = {
+    feed() {}, isIdle: () => detState.idle && !rollbackStarted, isBusy: () => false,
+    sawEcho: () => false, // echo never appears → ECHO_TIMEOUT
+    switchDialogReady: () => false, looksLikeDialog: () => detState.dialog, epoch: () => 0,
+  };
+  const failures = [];
+  const driver = createDriver({
+    now: clk.now, delay: clk.delay,
+    // The moment rollback starts clearing, the screen is no longer provably idle
+    // (simulating a resize taint) — so rollback returns 'unclean'.
+    write: (s) => { if (s === '\x15') rollbackStarted = true; },
+    detector,
+    notifier: { fallbackDetected() {}, note() {}, restoreVerified() {}, restoreFailed: (t, r) => failures.push(r) },
+    restoreTarget: makeRestoreTarget(null),
+    quiesceMs: 100,
+    injectOpts: { echoTimeoutMs: 200, dialogWaitMs: 60, rollbackStableMs: 20, pollMs: 20, maxCleanupAttempts: 2 },
+  });
+  driver.onBind(SESSION);
+  driver.onFallback({ originalModel: 'claude-fable-5' });
+  driver.onTurnComplete();
+  clk.delay(200);
+  await driver.tick(); // gate opens, inject → ECHO_TIMEOUT → rollback unclean → CLEANUP
+  assert.equal(driver.state, 'CLEANUP');
+  assert.equal(driver.injectionActive(), true, 'input stays blocked, not released after one pass');
+  // CLEANUP retries; still cannot prove clean → fail closed (never a clean claim).
+  for (let i = 0; i < 4; i++) { clk.delay(200); await driver.tick(); }
+  assert.equal(driver.state, 'FAILED');
+  assert.equal(driver.injectionActive(), false);
+});
+
 test('driver: CLEANUP that cannot prove clean fails CLOSED and never unblocks early (Sol audit BLOCKER-1)', async () => {
   // If Escape does not dismiss the dialog (it stays stuck), cleanup must NOT
   // settle-and-unblock on the first pass — it retries, keeping input blocked,

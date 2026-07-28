@@ -36,7 +36,7 @@ sticky-fable --resume         # you get the idea
 | Windows | Direct passthrough + one warning (detector and ConPTY support deferred); requires a native `claude` executable — `.cmd`-only installs are rejected with a clear error |
 | User passed `--settings` / `--bare` / `--safe-mode` | Direct passthrough + one warning (these disable or collide with the sensor hooks — repeated `--settings` is last-wins, so ours can't coexist with yours) |
 | Inside another Claude Code session | Direct passthrough + one warning — a nested `claude` writes no persisted transcript, so detection can't bind |
-| Untested `claude` version | Runs unwatched + one warning — the tool never guesses an unverified transcript schema (tested: 2.1.204, 2.1.207; override: `STICKY_FABLE_ALLOW_UNTESTED=1`) |
+| Older/unrecognized `claude` version | Any parseable version ≥ 2.0.0 is watched (detection is read-only + schema-validated, so it can only miss, never misfire; auto degrades to notify if the TUI differs). Below 2.0.0, or a non-standard `--version` string, runs plain passthrough (`STICKY_FABLE_FORCE_WATCH=1` forces it; `STICKY_FABLE_NO_WATCH=1` disables watching entirely) |
 
 ### How detection works
 
@@ -71,7 +71,8 @@ Notify mode has zero runtime dependencies. Auto mode uses one **optional** depen
 | --- | --- |
 | `STICKY_FABLE_MODE` | `notify` (default). `auto` enables Stage 2 guarded auto-restore (needs a validated claude version + a working PTY backend; otherwise degrades to notify with a warning). |
 | `STICKY_FABLE_MODEL` | Explicit restore-target override (else the fallback's own `originalModel` is restored). Validated against a strict allowlist pattern (permits forms like `claude-fable-5[1m]`). |
-| `STICKY_FABLE_ALLOW_UNTESTED` | Set to `1` to run the detector on a `claude` version outside the tested allowlist. Default: untested versions run unwatched. |
+| `STICKY_FABLE_NO_WATCH` | Set to `1` to disable watching entirely (pure passthrough) on any version. |
+| `STICKY_FABLE_FORCE_WATCH` | Set to `1` to force watching even when the version can't be parsed, or when the environment looks like a nested Claude Code session. |
 
 ## Guarantees & non-goals
 
@@ -82,7 +83,7 @@ Notify mode has zero runtime dependencies. Auto mode uses one **optional** depen
 
 ## Caveats
 
-- **The detector is version-gated.** The transcript schema is validated per claude release; on an untested version the wrapper runs claude normally but unwatched (see `STICKY_FABLE_ALLOW_UNTESTED`).
+- **Version compatibility is by safe degradation, not an allowlist.** Detection reads the transcript JSONL (not the screen) and strictly validates every fallback event, so it works across versions and can only miss on a schema change, never misfire. Auto-restore attempts the `/model` injection on any watched version and falls back to notify if the TUI markers don't match. Versions validated end-to-end so far: 2.1.204, 2.1.207.
 - **Shelf life:** [#67009](https://github.com/anthropics/claude-code/issues/67009) proposes a native `refusalFallback: "sticky" | "retry-only"` setting. If Anthropic ships native auto-restore, this tool's reason to exist evaporates — subscribe to that issue.
 - If your workload can be decomposed into discrete steps, a headless loop over `claude -p` with per-step model checks is even more robust. sticky-fable targets the indivisible long interactive session.
 

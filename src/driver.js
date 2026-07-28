@@ -186,7 +186,12 @@ export function createDriver({
       }
     } else if (progress.typed) {
       if (superseded()) return 'superseded';
-      write('\x15'); // Ctrl-U clears our own stranded text (box was empty first)
+      // Clear our own stranded `/model <target>` text. The gate proved the box
+      // empty first, so this only deletes what we typed. Use Ctrl-U AND a run of
+      // backspaces (DEL) — Ctrl-U can be rebound (Sol audit; keybindings are
+      // user-configurable), but backspace clearing a short line is robust.
+      write('\x15');
+      write('\x7f'.repeat(80)); // ample to cover any `/model <id>` length
     } else {
       return 'clean'; // nothing was sent
     }
@@ -466,17 +471,27 @@ export function createDriver({
           // the screen is clean before input flows again. Never treat
           // absence-at-deadline as a clean submission (Sol BLOCKER-1).
           const rb = await rollback(progress, gen);
+          const failure = result === InjectResult.ECHO_TIMEOUT || result === InjectResult.UNRESOLVED;
+          const reason = result === InjectResult.ECHO_TIMEOUT
+            ? 'prompt echo not observed'
+            : result === InjectResult.UNRESOLVED
+              ? 'post-submit switch state could not be resolved'
+              : 'could not restore a clean prompt after abort';
           if (rb === 'superseded') {
             // The session changed / child exited; nothing more to do.
-          } else if (result === InjectResult.ECHO_TIMEOUT) {
-            fail('prompt echo not observed');
-          } else if (result === InjectResult.UNRESOLVED) {
-            fail('post-submit switch state could not be resolved');
-          } else if (rb === 'unclean' && !failedForSession) {
-            failedForSession = true;
-            state = States.FAILED;
-            notifier.restoreFailed?.(target, 'could not restore a clean prompt after abort');
+          } else if (rb === 'unclean') {
+            // NOT proven clean — a dialog may still be open, or a resize tainted
+            // the screen so we cannot verify it (Sol audit BLOCKER). Do NOT
+            // release input yet: hand off to CLEANUP's bounded retry, which
+            // re-Escapes and waits for a repaint to restore trust before it
+            // eventually settles. Preserve the failure disposition.
+            if (failure) { failedForSession = true; notifier.restoreFailed?.(target, reason); }
+            enterCleanup(failure ? 'failed' : 'watching');
+          } else if (failure) {
+            // Proven clean → releasing input is safe; the inject still failed.
+            fail(reason);
           }
+          // A CLEAN abort (user cancelled) needs no failure — input is released.
         }
       } catch (err) {
         if (!tok.aborted) fail(`injection error: ${err?.message ?? err}`);
