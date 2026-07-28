@@ -66,11 +66,12 @@ export function settingsFlagSupported(claudePath, { timeoutMs = PROBE_OPTS.timeo
     execFile(claudePath, ['--help'], { ...PROBE_OPTS, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (_err, stdout, stderr) => {
       const help = `${stdout ?? ''}${stderr ?? ''}`;
       if (!help) return resolve(false);
-      // Match a real OPTION line for `--settings` — `--settings` followed by a
-      // value/`=`/end, at the start of a (trimmed) line. This rejects
-      // `--settings-sources` (a different flag; `-` is a \b so a bare \b would
-      // false-match it) and any prose mention of the flag (Sol verification HIGH).
-      resolve(/^\s*--settings(?:[=,\s]|$)/m.test(help));
+      // Match a real OPTION line for `--settings`: at the start of a (trimmed)
+      // line, optionally after a short-flag alias like `-s, `, then `--settings`
+      // followed by a value/`=`/`,`/end. Rejects `--settings-sources` (a
+      // different flag — `-` is a \b, so a bare \b would false-match) and prose
+      // mentions (Sol verification HIGH; audit finding 7c allows the `-s, ` form).
+      resolve(/^\s*(?:-\w,\s*)?--settings(?:[=,\s]|$)/m.test(help));
     });
   });
 }

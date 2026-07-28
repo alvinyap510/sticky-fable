@@ -63,6 +63,7 @@ export function createDriver({
   let cleaning = false; // guards the async cleanup pass against re-entry
   let cleanupAttempts = 0; // bounded retries when the screen won't come clean
   let deferredFallbackTarget = null; // a fallback that arrived mid-CLEANUP
+  let verifiedThisTx = false; // MODEL_VERIFIED reached during the current injection
 
   function touch() { lastActivity = now(); }
 
@@ -119,7 +120,10 @@ export function createDriver({
     // While cleaning, a cancel cannot short-circuit the clean-prove (input must
     // stay blocked); it is a no-op except that a sensor gap / session reset,
     // which invalidate our view, clear a deferred fallback via their own paths.
-    if (state === States.WATCHING || state === States.MODEL_VERIFIED || state === States.CLEANUP) return;
+    // FAILED is TERMINAL (notify-only for the session remainder, state-machine.js)
+    // — a cancel must NOT move it back to WATCHING (audit finding 5).
+    if (state === States.WATCHING || state === States.MODEL_VERIFIED ||
+        state === States.CLEANUP || state === States.FAILED) return;
     if (state !== States.FAILED) notifier.note?.(`restoration cancelled (${reason})`);
     if (submittedAwaiting()) { enterCleanup('watching'); return; }
     resetToWatching();
@@ -177,7 +181,13 @@ export function createDriver({
       let sawDialog = false;
       while (now() < clsDeadline) {
         if (superseded()) return 'superseded';
-        if (detector.switchDialogReady() || detector.looksLikeDialog()) { sawDialog = true; break; }
+        // ACTUATE (send Escape) ONLY on the STRICT structural match — the real
+        // "Switch model?" dialog with Yes/No. The broad `looksLikeDialog`
+        // heuristic matches ordinary output (any "1." list, any "Yes…No"), so
+        // Escaping on it could interrupt real work (Esc = interrupt in a busy
+        // TUI) — audit finding 3. The broad heuristic still GATES (fail-closed)
+        // via the stability check below; it just never fires a keystroke.
+        if (detector.switchDialogReady()) { sawDialog = true; break; }
         await delay(pollMs);
       }
       if (sawDialog) {
@@ -344,6 +354,7 @@ export function createDriver({
         if (outcome === 'error') return fail('command rejected');
         if (outcome === 'ok') {
           state = States.MODEL_VERIFIED;
+          verifiedThisTx = true; // note success even if this races the injector
           notifier.restoreVerified?.(pendingTarget);
           resetToWatching();
           return;
@@ -435,6 +446,7 @@ export function createDriver({
       abort = tok;
       const progress = {};
       activeProgress = progress; // exposes {typed, submitted} to a later termination
+      verifiedThisTx = false;
       try {
         const result = await injectModel(
           {
@@ -448,14 +460,22 @@ export function createDriver({
           target,
           injectOpts,
         );
-        // ABORTED always needs rollback of any stranded phase-1 text (its whole
-        // point); it never coincides with completed confirmation (an abort that
-        // fired after verification would not have set the abort flag). For
-        // UNRESOLVED, defer to confirmation ONLY if the `/model` footprint
-        // genuinely arrived during the injection — i.e. we are specifically in
-        // COMMAND_ACCEPTED awaiting stdout. Any other non-RESTORING state
-        // (a cancel/reset/new-fallback racing the deadline) is NOT progress and
-        // must take the rollback path (Sol re-review MEDIUM-1).
+        // Verification can COMPLETE during the injector's post-submit wait: the
+        // tailer delivers the `/model` footprint + stdout success while the
+        // injector is still confirming, MODEL_VERIFIED runs resetToWatching()
+        // which signals the abort token, and the injector then returns ABORTED
+        // (audit finding 1). The restore SUCCEEDED and the screen is clean — do
+        // NOT roll back (that would needlessly block input for the full dialog
+        // horizon after a completed restore).
+        if (verifiedThisTx) {
+          // nothing to do — already WATCHING with a clean prompt.
+        } else {
+        // ABORTED needs rollback of any stranded phase-1 text. For UNRESOLVED,
+        // defer to confirmation ONLY if the `/model` footprint genuinely arrived
+        // during the injection — i.e. we are specifically in COMMAND_ACCEPTED
+        // awaiting stdout. Any other non-RESTORING state (a cancel/reset/
+        // new-fallback racing the deadline) is NOT progress and must take the
+        // rollback path (Sol re-review MEDIUM-1).
         const confirmProgressed = state === States.COMMAND_ACCEPTED && confirmPhase === 'await-stdout';
         const awaitConfirmation =
           result === InjectResult.SUBMITTED ||
@@ -506,6 +526,7 @@ export function createDriver({
           }
           // A CLEAN abort (user cancelled) needs no failure — input is released.
         }
+        } // end: not verifiedThisTx
       } catch (err) {
         if (!tok.aborted) fail(`injection error: ${err?.message ?? err}`);
       } finally {

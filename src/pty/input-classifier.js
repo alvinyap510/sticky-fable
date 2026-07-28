@@ -19,8 +19,9 @@ const AUTO_RESPONSE_PATTERNS = [
   /^\x1b\[\?\d[0-9;]*c/, // primary Device Attributes
   /^\x1b\[I/, // focus in
   /^\x1b\[O/, // focus out
-  /^\x1b\]11;rgb:[0-9a-f/]+\x07/i, // background color report (OSC 11)
+  /^\x1b\]1[01];rgb:[0-9a-f/]+(\x07|\x1b\\)/i, // fg/bg color report (OSC 10/11)
   /^\x1b\[\d+;\d+;\d+;\d+;\d+t/, // window size report
+  /^\x1b\[\?\d*u/, // kitty keyboard-protocol flags reply (CSI ? flags u)
   /^\x1bP[!-~]*\x1b\\/, // DCS ... ST (e.g. DECRQSS replies)
 ];
 

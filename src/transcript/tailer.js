@@ -98,11 +98,15 @@ export function createTailer(filePath, {
       return false;
     }
     ino = st.ino;
-    // First bind reads from the START only for a fresh session file that did NOT
-    // already exist when we began watching — so a bind-gap fallback is caught
-    // without replaying content that predates the session. A `resume` (explicit
-    // readFromStart === false) always seeks EOF, even for an absent-then-created
-    // file. Every recovery (truncation/replacement) also seeks EOF.
+    // First-bind offset baseline. A `resume` (readFromStart === false) ALWAYS
+    // seeks EOF so a prior transcript's history never replays. For a fresh
+    // startup/clear session (readFromStart === true) or an unspecified source,
+    // read from 0 ONLY IF the file did not already exist when we began watching:
+    // in practice the transcript does not exist at SessionStart (it appears at
+    // the first turn), so this reads a genuinely-new file from the start and
+    // catches a bind-gap fallback — while the existedAtStart guard still refuses
+    // to replay content that predated our watch in the unexpected pre-existing
+    // case (audit finding 4: a pre-existing file is treated conservatively).
     const startFromZero = readFromStart === false ? false : !existedAtStart;
     offset = (!firstBindDone && startFromZero) ? 0 : st.size;
     firstBindDone = true;

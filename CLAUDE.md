@@ -29,7 +29,7 @@ Do not claim "byte-for-byte" transparency — a nested PTY genuinely alters TTY 
 | --- | --- |
 | Interactive TTY (macOS/Linux, Node ≥ 22) | PTY wrapper + detector; `STICKY_FABLE_MODE` = `notify` (default) or `auto` |
 | Non-interactive / piped / known or unknown subcommands | Direct inherited-stdio spawn — no PTY, no injection |
-| Windows (v0) | Direct inherited-stdio spawn + one warning (ConPTY deferred) |
+| Windows (v0) | Direct inherited-stdio spawn + one warning (ConPTY deferred). A native `claude.exe` works; a `.cmd`-only install is rejected with a clear error (spawning `.cmd` without a shell is refused per CVE-2024-27980 hardening) rather than silently shelled out. |
 | Transcript binding ambiguous | Notify-only; never inject into an unidentified session |
 | Unrecognized claude version / schema | Auto-injection disabled (detection off if schema unrecognized), one warning, child proceeds normally |
 

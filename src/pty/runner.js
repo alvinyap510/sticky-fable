@@ -146,9 +146,11 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
   let inputDropWarned = false; // one warning per restoration that drops input
 
   const onStdin = (data) => {
-    // Interactive Ctrl-Z arrives as a raw byte (0x1a) in raw mode, not as
-    // SIGTSTP (review B2). Intercept it — never forward or buffer it.
-    if (data.includes(0x1a)) {
+    // Interactive Ctrl-Z arrives as a LONE raw byte (0x1a) in raw mode, not as
+    // SIGTSTP (review B2). Match only the lone byte — matching 0x1a ANYWHERE in
+    // a chunk would suspend the session on a paste that merely contains 0x1a
+    // (audit finding 7). Intercept it — never forward or buffer it.
+    if (data.length === 1 && data[0] === 0x1a) {
       if (driver.injectionActive()) {
         // Abort the transaction, then suspend. If we are mid-INJECTION the
         // injector's finally (onRestorationEnd) will honor pendingSuspend after

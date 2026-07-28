@@ -36,6 +36,16 @@ test('classify: plain for subcommands, -p, help, non-tty, win32, conflicts', () 
   assert.equal(classify(['--', 'prompt'], tty).mode, 'plain');
 });
 
+test('main: refuses to spawn past the recursion depth limit (audit finding 2)', async () => {
+  const { main } = await import('../src/main.js');
+  // A `claude` shim that re-invokes sticky-fable would loop forever via the
+  // ACTIVE_ENV passthrough; the depth counter caps it. At/above the limit main
+  // returns a fatal code WITHOUT resolving/spawning claude.
+  const r = await main([], { STICKY_FABLE_DEPTH: '3', STICKY_FABLE_ACTIVE: '1' });
+  assert.equal(r.code, 1);
+  process.exitCode = 0; // main() set process.exitCode=1 (product behavior); don't fail the test run
+});
+
 test('isNestedClaudeCode: detects a nested Claude Code environment, not a plain shell', () => {
   // Real user terminals carry none of these.
   assert.equal(isNestedClaudeCode({}), false);

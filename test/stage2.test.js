@@ -121,6 +121,11 @@ test('input classifier: human vs terminal auto-responses', () => {
   assert.equal(containsHumanInput('\x1b[O'), false);
   assert.equal(containsHumanInput('\x1b[I' + 'x'), true);
   assert.equal(containsHumanInput(PASTE_START + 'p' + PASTE_END), true);
+  // Terminal auto-responses added in the audit fix (finding 7): OSC 10 fg-color
+  // report and the kitty keyboard-protocol flags reply must NOT count as human
+  // (they'd otherwise cancel a pending restore on those terminals).
+  assert.equal(containsHumanInput('\x1b]10;rgb:ffff/ffff/ffff\x07'), false);
+  assert.equal(containsHumanInput('\x1b[?1u'), false);
 });
 
 // --- injector ---
@@ -632,6 +637,67 @@ test('driver: CLEANUP dismisses a LATE switch dialog before unblocking input (So
   assert.ok(h.writes.includes('\x1b'), 'cleanup must Escape the late dialog');
   assert.equal(h.driver.state, 'FAILED');
   assert.equal(h.driver.injectionActive(), false, 'input flows only after the dialog is gone');
+});
+
+test('driver: verification completing DURING injection skips the needless rollback (audit finding 1)', async () => {
+  // The tailer can deliver stdout success while the injector is still in its
+  // post-submit wait; MODEL_VERIFIED aborts the injector. The restore SUCCEEDED
+  // and the screen is clean — the driver must NOT then run the full-horizon
+  // rollback (which would block input for ~8s after a completed restore).
+  const h = makeHarness({ injectOverrides: { dialogWaitMs: 8000, echoTimeoutMs: 500, submitIdleStableMs: 500, pollMs: 20 } });
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200);
+  const tickP = h.driver.tick();                 // begins injecting; enters phase-4 wait
+  confirm(h.driver, 'claude-fable-5', { ok: true }); // MODEL_VERIFIED arrives DURING the wait
+  const t0 = h.clk.now();
+  await tickP;
+  const burned = h.clk.now() - t0;
+  assert.equal(h.driver.state, 'WATCHING');
+  assert.deepEqual(h.verified, ['claude-fable-5']);
+  assert.ok(burned < 2000, `must not burn the 8s dialog horizon after a verified restore (burned ${burned}ms)`);
+  assert.equal(h.driver.injectionActive(), false, 'input flows immediately after a verified restore');
+});
+
+test('driver: rollback Escapes only on the STRICT dialog match, not the broad heuristic (audit finding 3)', async () => {
+  // A busy screen where looksLikeDialog() matches (e.g. a "1." list) but the
+  // strict switchDialogReady() does not — rollback must NOT send Escape (which
+  // would interrupt real work).
+  const clk = fakeClock();
+  const writes = [];
+  let echo = false, submitted = false;
+  const detector = {
+    feed() {}, isIdle: () => !submitted, isBusy: () => submitted,
+    sawEcho: () => echo, switchDialogReady: () => false, looksLikeDialog: () => submitted, epoch: () => 0,
+  };
+  const driver = createDriver({
+    now: clk.now, delay: clk.delay,
+    write: (s) => { writes.push(s); if (s.startsWith('/model')) echo = true; if (s === '\r') submitted = true; },
+    detector, notifier: { fallbackDetected() {}, note() {}, restoreVerified() {}, restoreFailed() {} },
+    restoreTarget: makeRestoreTarget(null),
+    quiesceMs: 100, injectOpts: { echoTimeoutMs: 300, dialogWaitMs: 100, submitIdleStableMs: 40, rollbackStableMs: 20, pollMs: 20, maxCleanupAttempts: 1 },
+  });
+  driver.onBind(SESSION);
+  driver.onFallback({ originalModel: 'claude-fable-5' });
+  driver.onTurnComplete();
+  clk.delay(200);
+  await driver.tick(); // inject → submit → no idle/dialog → UNRESOLVED → rollback (no Escape) → CLEANUP
+  for (let i = 0; i < 3; i++) { clk.delay(200); await driver.tick(); }
+  assert.ok(!writes.includes('\x1b'), 'no Escape sent when only the broad heuristic matched');
+});
+
+test('driver: FAILED is terminal — user activity does not move it back to WATCHING (audit finding 5)', async () => {
+  const h = makeHarness();
+  h.driver.onFallback({ originalModel: 'claude-fable-5' });
+  h.driver.onTurnComplete();
+  h.clk.delay(200); await h.driver.tick();
+  confirm(h.driver, 'claude-fable-5', { ok: false }); // rejected → CLEANUP
+  h.clk.delay(200); await h.driver.tick();            // cleanup → FAILED
+  assert.equal(h.driver.state, 'FAILED');
+  h.driver.onUserActivity();
+  assert.equal(h.driver.state, 'FAILED', 'FAILED is terminal, not reset to WATCHING');
+  h.driver.onSuspend();
+  assert.equal(h.driver.state, 'FAILED');
 });
 
 test('driver: input stays BLOCKED through confirmation, released only on verify (Sol re-review BLOCKER-1)', async () => {

@@ -31,17 +31,38 @@ export function isNestedClaudeCode(env = process.env) {
   return NESTED_MARKERS.some((k) => typeof env[k] === 'string' && env[k] !== '');
 }
 
+// Bounds runaway wrapper recursion. If a user puts a `claude` shim on PATH that
+// re-invokes sticky-fable (e.g. `exec sticky-fable "$@"`), the ACTIVE_ENV
+// passthrough below would spawn the shim → sticky-fable → shim → … forever
+// (audit finding 2). Every spawn increments this; past the limit we refuse.
+const DEPTH_ENV = 'STICKY_FABLE_DEPTH';
+const MAX_DEPTH = 3;
+
 export async function main(argv, env = process.env) {
   const notifier = createNotifier();
   const config = loadConfig(env);
   for (const w of config.warnings) notifier.warn(w);
+
+  const depth = Number.parseInt(env[DEPTH_ENV] ?? '0', 10) || 0;
+  if (depth >= MAX_DEPTH) {
+    notifier.warn(
+      'sticky-fable is wrapping itself repeatedly — a `claude` shim on PATH is probably ' +
+      're-invoking it. Refusing to spawn to avoid an unbounded process chain. Use a shell ' +
+      'alias instead of a `claude` shim, or point PATH at the real claude binary.',
+    );
+    process.exitCode = 1;
+    return { code: 1, signal: null };
+  }
+  // Env for every child spawn: mark the wrapper active and carry the incremented
+  // depth so a looping shim is caught within MAX_DEPTH steps.
+  const childEnv = { ...env, [ACTIVE_ENV]: '1', [DEPTH_ENV]: String(depth + 1) };
 
   const claudePath = resolveClaude(env);
 
   // Nested invocation (alias/PATH shadowing): degrade to plain passthrough
   // rather than stacking wrappers.
   if (env[ACTIVE_ENV]) {
-    return spawnMirrored(claudePath, argv, env);
+    return spawnMirrored(claudePath, argv, childEnv);
   }
 
   const { mode, reason } = classify(argv, {});
@@ -51,7 +72,7 @@ export async function main(argv, env = process.env) {
     if (reason.includes('unwatched') || reason.startsWith('win32')) {
       notifier.warn(reason);
     }
-    return spawnMirrored(claudePath, argv, { ...env, [ACTIVE_ENV]: '1' });
+    return spawnMirrored(claudePath, argv, childEnv);
   }
 
   // Interactive session, but running INSIDE another Claude Code session (e.g.
@@ -67,7 +88,7 @@ export async function main(argv, env = process.env) {
       'transcript, so fallback detection is unavailable. Running unwatched. ' +
       'If this is actually a normal terminal, set STICKY_FABLE_FORCE_WATCH=1 to watch anyway.',
     );
-    return spawnMirrored(claudePath, argv, { ...env, [ACTIVE_ENV]: '1' });
+    return spawnMirrored(claudePath, argv, childEnv);
   }
 
   // Version policy (permissive, safe-by-degradation — see version.js). Sensors
@@ -84,13 +105,13 @@ export async function main(argv, env = process.env) {
     notifier.warn(
       `claude version ${version?.raw ?? 'unknown'} predates the hook/transcript support this needs; running unwatched`,
     );
-    return spawnMirrored(claudePath, argv, { ...env, [ACTIVE_ENV]: '1' });
+    return spawnMirrored(claudePath, argv, childEnv);
   }
   if (!hasSettingsFlag) {
     notifier.warn(
       "this claude build does not expose the `--settings` flag the hook channel needs; running unwatched",
     );
-    return spawnMirrored(claudePath, argv, { ...env, [ACTIVE_ENV]: '1' });
+    return spawnMirrored(claudePath, argv, childEnv);
   }
   // On a version we have not empirically validated end-to-end, note that
   // detection is schema-validated (safe) and auto degrades to notify if the TUI
@@ -111,10 +132,10 @@ export async function main(argv, env = process.env) {
   if (config.mode === 'auto' && actuatorSupported(version, env)) {
     const restoreTarget = makeRestoreTarget(config.modelOverride);
     const capability = capabilityFor(version); // version-sensitive TUI markers (default today)
-    const result = await runPty(claudePath, argv, { env, notifier, restoreTarget, capability });
+    const result = await runPty(claudePath, argv, { env: childEnv, notifier, restoreTarget, capability });
     if (result !== null) return result;
     notifier.warn('PTY backend unavailable; running in notify-only mode');
   }
 
-  return runSensed(claudePath, argv, { env, notifier });
+  return runSensed(claudePath, argv, { env: childEnv, notifier });
 }
