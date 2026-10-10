@@ -2,3 +2,11 @@ node_modules/
 *.tgz
 .DS_Store
 references/
+# Lockfiles from other package managers (this repo uses npm / package-lock.json)
+pnpm-lock.yaml
+yarn.lock
+# Local logs, coverage, env, editor/agent state
+*.log
+coverage/
+.env*
+.claude/
