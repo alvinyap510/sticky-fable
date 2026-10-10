@@ -55,3 +55,24 @@ export function containsHumanInput(chunk) {
   }
   return s.length > 0;
 }
+
+/**
+ * Stateful detector for an interactive Ctrl-Z on raw-mode stdin. Returns a
+ * function `(chunk) => boolean` that is true only for a LONE 0x1a byte that
+ * arrives OUTSIDE a bracketed paste. Paste state is tracked ACROSS chunks
+ * (a chunk may carry both brackets; the last one wins), so paste content split
+ * down to a lone 0x1a never suspends the session (Sol verification LOW; audit
+ * finding 7). A Ctrl-Z coalesced with other bytes is not recognized — rare in
+ * raw mode, and forwarding it is the safe failure.
+ */
+export function createCtrlZDetector() {
+  let inPaste = false;
+  return (chunk) => {
+    const s = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('latin1');
+    const pasteAtStart = inPaste;
+    const sIdx = s.lastIndexOf(PASTE_START);
+    const eIdx = s.lastIndexOf(PASTE_END);
+    if (sIdx !== -1 || eIdx !== -1) inPaste = sIdx > eIdx;
+    return !pasteAtStart && s === '\x1a';
+  };
+}

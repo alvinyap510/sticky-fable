@@ -46,9 +46,12 @@ export function parseVersion(text) {
 // fires and startup would hang forever (Sol verification MEDIUM).
 const PROBE_OPTS = { timeout: 10_000, killSignal: 'SIGKILL' };
 
-export function resolveVersion(claudePath, { timeoutMs = PROBE_OPTS.timeout } = {}) {
+export function resolveVersion(claudePath, { timeoutMs = PROBE_OPTS.timeout, env = process.env } = {}) {
   return new Promise((resolve) => {
-    execFile(claudePath, ['--version'], { ...PROBE_OPTS, timeout: timeoutMs }, (err, stdout) => {
+    // `env` carries the recursion-depth marker so that if `claude` is a shim
+    // that re-invokes sticky-fable, the probe subprocess is ALSO depth-bounded
+    // (Sol verification BLOCKER-2) — not just the main spawn paths.
+    execFile(claudePath, ['--version'], { ...PROBE_OPTS, timeout: timeoutMs, env }, (err, stdout) => {
       resolve(err ? null : parseVersion(stdout));
     });
   });
@@ -61,9 +64,9 @@ export function resolveVersion(claudePath, { timeoutMs = PROBE_OPTS.timeout } = 
 // major could drop the flag). If `--help` doesn't advertise `--settings`, we run
 // plain passthrough so we never break startup with an unsupported flag. Returns
 // false conservatively if help can't be read.
-export function settingsFlagSupported(claudePath, { timeoutMs = PROBE_OPTS.timeout } = {}) {
+export function settingsFlagSupported(claudePath, { timeoutMs = PROBE_OPTS.timeout, env = process.env } = {}) {
   return new Promise((resolve) => {
-    execFile(claudePath, ['--help'], { ...PROBE_OPTS, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (_err, stdout, stderr) => {
+    execFile(claudePath, ['--help'], { ...PROBE_OPTS, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env }, (_err, stdout, stderr) => {
       const help = `${stdout ?? ''}${stderr ?? ''}`;
       if (!help) return resolve(false);
       // Match a real OPTION line for `--settings`: at the start of a (trimmed)

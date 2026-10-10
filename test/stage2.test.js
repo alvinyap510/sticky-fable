@@ -195,7 +195,7 @@ function makeHarness({ autoEcho = true, escapeClearsDialog = true, injectOverrid
   const detState = { idle: true, empty: true, echo: false, dialog: false, epoch: 0 };
   const detector = {
     feed() {}, isIdle: () => detState.idle && detState.empty, isBusy: () => !detState.idle,
-    sawEcho: () => detState.echo, switchDialogReady: () => detState.dialog,
+    sawEcho: () => detState.echo, switchDialogReady: () => detState.dialog, switchDialogOpen: () => detState.dialog,
     looksLikeDialog: () => detState.dialog, epoch: () => detState.epoch,
   };
   const notifier = {
@@ -488,7 +488,7 @@ test('driver: an UNCLEAN inline rollback routes to CLEANUP, never releases input
   const detector = {
     feed() {}, isIdle: () => detState.idle && !rollbackStarted, isBusy: () => false,
     sawEcho: () => false, // echo never appears → ECHO_TIMEOUT
-    switchDialogReady: () => false, looksLikeDialog: () => detState.dialog, epoch: () => 0,
+    switchDialogReady: () => false, switchDialogOpen: () => false, looksLikeDialog: () => detState.dialog, epoch: () => 0,
   };
   const failures = [];
   const driver = createDriver({
@@ -550,7 +550,7 @@ test('driver: a fallback during ACTIVE injection survives an unclean abort-clean
   const detector = {
     feed() {}, isIdle: () => detState.idle && (!rbStarted || allowIdle), isBusy: () => false,
     sawEcho: () => false, // A's echo never appears
-    switchDialogReady: () => false, looksLikeDialog: () => false, epoch: () => 0,
+    switchDialogReady: () => false, switchDialogOpen: () => false, looksLikeDialog: () => false, epoch: () => 0,
   };
   const driver = createDriver({
     now: clk.now, delay: clk.delay,
@@ -668,7 +668,7 @@ test('driver: rollback Escapes only on the STRICT dialog match, not the broad he
   let echo = false, submitted = false;
   const detector = {
     feed() {}, isIdle: () => !submitted, isBusy: () => submitted,
-    sawEcho: () => echo, switchDialogReady: () => false, looksLikeDialog: () => submitted, epoch: () => 0,
+    sawEcho: () => echo, switchDialogReady: () => false, switchDialogOpen: () => false, looksLikeDialog: () => submitted, epoch: () => 0,
   };
   const driver = createDriver({
     now: clk.now, delay: clk.delay,

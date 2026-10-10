@@ -98,8 +98,8 @@ export async function main(argv, env = process.env) {
   // so an odd build/shim/future major can never break startup with an
   // unsupported flag (Sol verification HIGH). Both probes run in parallel.
   const [version, hasSettingsFlag] = await Promise.all([
-    resolveVersion(claudePath),
-    settingsFlagSupported(claudePath),
+    resolveVersion(claudePath, { env: childEnv }),
+    settingsFlagSupported(claudePath, { env: childEnv }),
   ]);
   if (!sensorsSupported(version, env)) {
     notifier.warn(

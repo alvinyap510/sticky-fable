@@ -7,7 +7,7 @@ import { routeSessionStart } from '../hooks/session-router.js';
 import { ACTIVE_ENV } from '../spawn-utils.js';
 import { loadPtyBackend, createPtyTransport } from './transport.js';
 import { createPromptDetector } from './prompt-detector.js';
-import { containsHumanInput } from './input-classifier.js';
+import { containsHumanInput, createCtrlZDetector } from './input-classifier.js';
 import { createDriver } from '../driver.js';
 
 // Inverse of os.constants.signals: number -> name, for mirroring any child
@@ -144,13 +144,15 @@ export async function runPty(claudePath, argv, { env = process.env, notifier, re
   }
 
   let inputDropWarned = false; // one warning per restoration that drops input
+  const isCtrlZ = createCtrlZDetector(); // tracks bracketed-paste state across chunks
 
   const onStdin = (data) => {
     // Interactive Ctrl-Z arrives as a LONE raw byte (0x1a) in raw mode, not as
-    // SIGTSTP (review B2). Match only the lone byte — matching 0x1a ANYWHERE in
-    // a chunk would suspend the session on a paste that merely contains 0x1a
-    // (audit finding 7). Intercept it — never forward or buffer it.
-    if (data.length === 1 && data[0] === 0x1a) {
+    // SIGTSTP (review B2). Only a lone 0x1a OUTSIDE a bracketed paste counts —
+    // never a 0x1a inside pasted content, even when the paste is split across
+    // chunks (audit finding 7, Sol verification LOW). Intercept it — never
+    // forward or buffer it. (Call on every chunk so paste state stays current.)
+    if (isCtrlZ(data)) {
       if (driver.injectionActive()) {
         // Abort the transaction, then suspend. If we are mid-INJECTION the
         // injector's finally (onRestorationEnd) will honor pendingSuspend after

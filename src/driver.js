@@ -181,13 +181,19 @@ export function createDriver({
       let sawDialog = false;
       while (now() < clsDeadline) {
         if (superseded()) return 'superseded';
-        // ACTUATE (send Escape) ONLY on the STRICT structural match — the real
-        // "Switch model?" dialog with Yes/No. The broad `looksLikeDialog`
-        // heuristic matches ordinary output (any "1." list, any "Yes…No"), so
-        // Escaping on it could interrupt real work (Esc = interrupt in a busy
-        // TUI) — audit finding 3. The broad heuristic still GATES (fail-closed)
-        // via the stability check below; it just never fires a keystroke.
-        if (detector.switchDialogReady()) { sawDialog = true; break; }
+        // ACTUATE (send Escape) when OUR "Switch model?" modal is OPEN —
+        // recognized by its title plus a Yes/No option line, WITHOUT requiring
+        // the strict confirm-ready structure (adjacent options, Yes-selected).
+        // switchDialogReady is too strict for the Escape decision: on an
+        // unvalidated version whose dialog wraps its options or defaults to No,
+        // a genuine switch modal would never match and would be left stranded
+        // (Sol verification BLOCKER-1). The broad `looksLikeDialog` heuristic is
+        // the opposite error — it matches ordinary output (any "1." list, any
+        // "Yes…No") so Escaping on it could interrupt real work (audit finding
+        // 3). switchDialogOpen is the correct middle: it fires only on our modal.
+        // The broad heuristic still GATES (fail-closed) via the stability check
+        // below; it just never fires a keystroke.
+        if (detector.switchDialogOpen()) { sawDialog = true; break; }
         await delay(pollMs);
       }
       if (sawDialog) {
@@ -225,6 +231,32 @@ export function createDriver({
       await delay(pollMs);
     }
     return 'unclean';
+  }
+
+  // Short, bounded stable-clean-prompt wait used ONLY after a VERIFIED success,
+  // to let the TUI finish repainting before input is released (Sol verification
+  // HIGH). Unlike rollback it sends NO keystrokes and never watches the full
+  // dialog horizon — there is no dialog after a verified switch, only a possibly
+  // still-settling header/input box. Input remains blocked while this awaits
+  // (the caller still holds `injecting === true`). Returns when the prompt is a
+  // stable clean idle, or when the short deadline elapses (the switch is already
+  // confirmed, so we never block a verified restore indefinitely).
+  async function proveCleanShort(gen) {
+    const pollMs = injectOpts.pollMs ?? 50;
+    const stableMs = injectOpts.rollbackStableMs ?? 150;
+    const deadline = now() + (injectOpts.verifiedSettleMs ?? 2000);
+    let stableSince = null;
+    while (now() < deadline) {
+      if (gen !== sessionGen || terminated) return;
+      const clean = detector.isIdle() && !detector.looksLikeDialog();
+      if (clean) {
+        if (stableSince === null) stableSince = now();
+        if (now() - stableSince >= stableMs) return;
+      } else {
+        stableSince = null;
+      }
+      await delay(pollMs);
+    }
   }
 
   return {
@@ -468,7 +500,15 @@ export function createDriver({
         // NOT roll back (that would needlessly block input for the full dialog
         // horizon after a completed restore).
         if (verifiedThisTx) {
-          // nothing to do — already WATCHING with a clean prompt.
+          // The restore SUCCEEDED (MODEL_VERIFIED) and state is already
+          // WATCHING. Do NOT run the full dialog-horizon rollback — there is no
+          // dialog to dismiss after a verified switch. But stdout success proves
+          // the COMMAND ran, not that the TUI finished REPAINTING (the header /
+          // input box may still be settling), so give the prompt a SHORT bounded
+          // window to become a stable clean idle before input is released (Sol
+          // verification HIGH). Input stays blocked meanwhile (`injecting` is
+          // still true).
+          await proveCleanShort(gen);
         } else {
         // ABORTED needs rollback of any stranded phase-1 text. For UNRESOLVED,
         // defer to confirmation ONLY if the `/model` footprint genuinely arrived

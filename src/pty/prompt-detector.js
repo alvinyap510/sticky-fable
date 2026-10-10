@@ -105,6 +105,26 @@ export function createPromptDetector({ cols = 120, rows = 32, markers = DEFAULT_
       return yesSelected && !noSelected;
     },
 
+    // Is OUR "Switch model?" dialog OPEN — recognized by the title plus a Yes/No
+    // option line below it, WITHOUT requiring the strict confirm-ready structure
+    // (adjacent options, Yes-selected). This is the correct predicate for the
+    // rollback's Escape decision (Sol verification BLOCKER-1): switchDialogReady
+    // is too strict to recognize a dialog with a wrapped/non-adjacent layout or
+    // a No-selected default (an unvalidated version), leaving it stranded;
+    // looksLikeDialog is too broad and would Escape ordinary output. This matches
+    // specifically our modal so Escape dismisses it, and nothing else.
+    switchDialogOpen() {
+      if (!screen.trusted) return false;
+      const rows = screen.lines();
+      let titleIdx = -1;
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (rows[i].includes(DIALOG_TITLE)) { titleIdx = i; break; }
+      }
+      if (titleIdx === -1) return false;
+      const region = rows.slice(titleIdx + 1, titleIdx + 14);
+      return region.some((r) => YES_OPTION.test(r)) || region.some((r) => NO_OPTION.test(r));
+    },
+
     // Any dialog-ish state at all (used to hold the gate). Broader than the
     // switch dialog: any non-idle, non-busy modal content.
     looksLikeDialog() {
